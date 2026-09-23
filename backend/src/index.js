@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 
-import { ensureSchema } from './db.js';
+import { ensureSchema, pool } from './db.js';
 import { jwtSecretProblem } from './auth.js';
 import authRoutes from './routes/auth.js';
 import usersRoutes from './routes/users.js';
@@ -58,9 +58,39 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
 });
 
+// A stray rejected promise must not take the API down mid-booking. Log it and
+// keep serving; a genuinely broken process still dies on uncaughtException and
+// pm2 restarts it while the other cluster instance keeps answering.
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e));
+
 const PORT = Number(process.env.PORT || 4000);
+let server;
 ensureSchema()
   .catch((e) => console.warn('ensureSchema failed (continuing):', e.message))
   .finally(() => {
-    app.listen(PORT, () => console.log(`API listening on http://localhost:${PORT}`));
+    server = app.listen(PORT, () => {
+      console.log(`API listening on http://localhost:${PORT}`);
+      // pm2 wait_ready: a reload only retires the old instance once this one is up.
+      if (process.send) process.send('ready');
+    });
+    // Must outlive Apache's pooled backend connections, or Apache reuses a
+    // socket Node has just closed and the visitor gets a 502.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
   });
+
+// Graceful shutdown for `pm2 reload`: stop accepting, finish in-flight requests
+// (a booking transaction must not be cut in half), then close the DB pool.
+async function shutdown(signal) {
+  console.log(`${signal} received, draining…`);
+  const force = setTimeout(() => process.exit(1), 10_000);
+  force.unref();
+  try {
+    if (server) await new Promise((r) => server.close(r));
+    await pool.end();
+  } finally {
+    process.exit(0);
+  }
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

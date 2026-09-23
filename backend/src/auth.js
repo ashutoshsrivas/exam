@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import bcryptjs from 'bcryptjs';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 
@@ -15,6 +15,17 @@ const PUBLIC_SECRETS = new Set([
 ]);
 
 const MIN_SECRET_LENGTH = 32;
+
+// Prefer the native `bcrypt` binding: it hashes on libuv's thread pool, so a burst
+// of logins (every faculty member at once when bookings open) doesn't freeze the
+// event loop the way pure-JS bcryptjs does. Hashes are interchangeable, so fall
+// back to bcryptjs when the native module isn't installed or fails to load.
+const bcrypt = await import('bcrypt')
+  .then((m) => m.default ?? m)
+  .catch(() => {
+    console.warn('native bcrypt unavailable — falling back to bcryptjs (slower under load)');
+    return bcryptjs;
+  });
 
 // Returns a human-readable problem with the configured secret, or null if it is
 // fit to sign with. index.js calls this at boot and refuses to start on it.
@@ -65,4 +76,18 @@ export async function verifyPassword(plain, stored) {
 
 export async function hashPassword(plain) {
   return bcrypt.hash(plain, 10);
+}
+
+// A bcrypt comparison against a fixed hash of a random value. Used when no
+// account matched, so a failed login costs the same time whether or not the
+// identifier exists. The result is always false and is deliberately discarded.
+const DUMMY_HASH = bcryptjs.hashSync('login-timing-equaliser', 10);
+
+export async function dummyVerify(plain) {
+  try {
+    await bcrypt.compare(String(plain ?? ''), DUMMY_HASH);
+  } catch {
+    // never surfaces — this exists only to burn the same time as a real check
+  }
+  return false;
 }

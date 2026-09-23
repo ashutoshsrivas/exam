@@ -9,6 +9,11 @@ export const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   namedPlaceholders: false,
+  // Fail a request fast rather than hanging it when MySQL is restarting, and
+  // keep idle sockets alive so MySQL's wait_timeout doesn't hand us dead ones.
+  connectTimeout: 10_000,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10_000,
 });
 
 export async function ensureSchema() {
