@@ -41,6 +41,9 @@ const ROLES = [
   'Research Scholar', 'Special Role 1', 'Special Role 2', 'Special Role 3', 'Special Role 4', 'Admin',
 ];
 
+// Radix Select can't use '' as an item value, so "no role filter" needs a sentinel.
+const ALL_ROLES = '__all__';
+
 const SAMPLE_HEADERS = ['employeeid', 'name', 'email', 'phone', 'role', 'department', 'password'];
 
 export default function CohortDetailPage() {
@@ -56,6 +59,7 @@ export default function CohortDetailPage() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSelected, setPickerSelected] = useState<Set<number>>(new Set());
   const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerRole, setPickerRole] = useState(ALL_ROLES);
   const [pickerBusy, setPickerBusy] = useState(false);
 
   const [manualOpen, setManualOpen] = useState(false);
@@ -87,12 +91,41 @@ export default function CohortDetailPage() {
 
   const memberIds = useMemo(() => new Set((data?.members ?? []).map((m) => m.id)), [data]);
 
+  const nonMembers = useMemo(() => allUsers.filter((u) => !memberIds.has(u.id)), [allUsers, memberIds]);
+
+  // Roles offered in the filter come from the data, not the canonical ROLES list:
+  // legacy rows carry spellings the list doesn't have, and those users need to be reachable too.
+  const pickerRoleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of nonMembers) counts.set(u.role, (counts.get(u.role) ?? 0) + 1);
+    return Array.from(counts.entries()).sort(([a], [b]) => a.localeCompare(b));
+  }, [nonMembers]);
+
   const candidates = useMemo(() => {
     const term = pickerSearch.toLowerCase().trim();
-    return allUsers
-      .filter((u) => !memberIds.has(u.id))
+    return nonMembers
+      .filter((u) => pickerRole === ALL_ROLES || u.role === pickerRole)
       .filter((u) => !term || [u.name, u.email, u.employeeid, u.role, u.department].some((v) => (v || '').toLowerCase().includes(term)));
-  }, [allUsers, memberIds, pickerSearch]);
+  }, [nonMembers, pickerRole, pickerSearch]);
+
+  const visibleSelected = candidates.filter((u) => pickerSelected.has(u.id)).length;
+  const allVisibleSelected: boolean | 'indeterminate' =
+    candidates.length > 0 && visibleSelected === candidates.length ? true : visibleSelected > 0 ? 'indeterminate' : false;
+
+  function toggleAllVisible() {
+    setPickerSelected((cur) => {
+      const next = new Set(cur);
+      if (allVisibleSelected === true) candidates.forEach((u) => next.delete(u.id));
+      else candidates.forEach((u) => next.add(u.id));
+      return next;
+    });
+  }
+
+  function resetPicker() {
+    setPickerSelected(new Set());
+    setPickerSearch('');
+    setPickerRole(ALL_ROLES);
+  }
 
   const filteredMembers = useMemo(() => {
     if (!data) return [];
@@ -125,8 +158,7 @@ export default function CohortDetailPage() {
       });
       setMessage({ text: `Added ${res.added} member${res.added === 1 ? '' : 's'}.`, type: 'success' });
       setPickerOpen(false);
-      setPickerSelected(new Set());
-      setPickerSearch('');
+      resetPicker();
       await reload();
     } catch (e) {
       setMessage({ text: (e as Error).message, type: 'error' });
@@ -333,28 +365,48 @@ export default function CohortDetailPage() {
       )}
 
       {/* Pick existing users */}
-      <Dialog open={pickerOpen} onOpenChange={(o) => { setPickerOpen(o); if (!o) { setPickerSelected(new Set()); setPickerSearch(''); } }}>
+      <Dialog open={pickerOpen} onOpenChange={(o) => { setPickerOpen(o); if (!o) resetPicker(); }}>
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>Add existing users</DialogTitle>
             <p className="text-sm text-muted-foreground">
-              {candidates.length} user{candidates.length === 1 ? '' : 's'} not yet in this cohort.
+              {nonMembers.length} user{nonMembers.length === 1 ? '' : 's'} not yet in this cohort.
             </p>
           </DialogHeader>
           <div className="space-y-3">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                className="pl-9"
-                placeholder="Search…"
-                value={pickerSearch}
-                onChange={(e) => setPickerSearch(e.target.value)}
-              />
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="pl-9"
+                  placeholder="Search…"
+                  value={pickerSearch}
+                  onChange={(e) => setPickerSearch(e.target.value)}
+                />
+              </div>
+              <Select value={pickerRole} onValueChange={setPickerRole}>
+                <SelectTrigger className="sm:w-56" aria-label="Filter by role"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_ROLES}>All roles ({nonMembers.length})</SelectItem>
+                  {pickerRoleCounts.map(([role, n]) => (
+                    <SelectItem key={role} value={role}>{role || '(no role)'} ({n})</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
+            {candidates.length > 0 && (
+              <label className="flex cursor-pointer items-center gap-3 px-4 text-sm">
+                <Checkbox checked={allVisibleSelected} onCheckedChange={toggleAllVisible} />
+                <span className="font-medium">
+                  Select all {candidates.length}
+                  {pickerRole !== ALL_ROLES || pickerSearch ? ' matching' : ''}
+                </span>
+              </label>
+            )}
             <div className="max-h-[420px] space-y-1 overflow-y-auto rounded-lg border bg-white p-2">
               {candidates.length === 0 ? (
                 <div className="py-6 text-center text-sm text-muted-foreground">
-                  {pickerSearch ? 'No users match that search.' : 'Every existing user is already a member.'}
+                  {pickerSearch || pickerRole !== ALL_ROLES ? 'No users match these filters.' : 'Every existing user is already a member.'}
                 </div>
               ) : (
                 candidates.map((u) => {
@@ -388,7 +440,10 @@ export default function CohortDetailPage() {
               )}
             </div>
             <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground">{pickerSelected.size} selected</span>
+              <span className="text-muted-foreground">
+                {pickerSelected.size} selected
+                {pickerSelected.size > visibleSelected && ` (${pickerSelected.size - visibleSelected} hidden by filters)`}
+              </span>
               {pickerSelected.size > 0 && (
                 <button type="button" onClick={() => setPickerSelected(new Set())} className="text-muted-foreground underline-offset-2 hover:text-destructive hover:underline">
                   Clear

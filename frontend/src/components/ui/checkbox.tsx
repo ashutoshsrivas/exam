@@ -2,7 +2,7 @@
 
 import * as React from 'react';
 import * as CheckboxPrimitive from '@radix-ui/react-checkbox';
-import { Check } from 'lucide-react';
+import { Check, Minus } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const Checkbox = React.forwardRef<
@@ -12,16 +12,18 @@ const Checkbox = React.forwardRef<
   <CheckboxPrimitive.Root
     ref={ref}
     className={cn(
-      'peer h-4 w-4 shrink-0 rounded border border-input bg-white shadow-sm transition-colors',
+      'peer group h-4 w-4 shrink-0 rounded border border-input bg-white shadow-sm transition-colors',
       'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
       'disabled:cursor-not-allowed disabled:opacity-50',
       'data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground data-[state=checked]:border-primary',
+      'data-[state=indeterminate]:bg-primary data-[state=indeterminate]:text-primary-foreground data-[state=indeterminate]:border-primary',
       className
     )}
     {...props}
   >
     <CheckboxPrimitive.Indicator className="flex h-full w-full items-center justify-center">
-      <Check className="h-3 w-3" strokeWidth={3} />
+      <Check className="h-3 w-3 group-data-[state=indeterminate]:hidden" strokeWidth={3} />
+      <Minus className="hidden h-3 w-3 group-data-[state=indeterminate]:block" strokeWidth={3} />
     </CheckboxPrimitive.Indicator>
   </CheckboxPrimitive.Root>
 ));
