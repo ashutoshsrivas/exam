@@ -7,7 +7,7 @@ router.use(requireAuth);
 
 const SELECT_COLS = `d.id, d.title, d.academicsession, d.type, d.professor, d.assistantprofessor,
   d.associateprofessor, d.researchscholar, d.specialrole1, d.specialrole2, d.specialrole3, d.specialrole4,
-  d.accepting_bookings, d.createdat, d.cohort_id, c.name AS cohort_name`;
+  d.accepting_bookings, d.allow_edits, d.createdat, d.cohort_id, c.name AS cohort_name`;
 
 // list duties — admin sees all, non-admin only sees those in cohorts they belong to AND accepting bookings.
 // A duty with cohort_id IS NULL is visible to nobody (admin-only).
@@ -153,6 +153,28 @@ router.patch('/:id/booking-status', requireAdmin, asyncHandler(async (req, res) 
   const value = accepting_bookings ? 1 : 0;
   await pool.query('UPDATE duties SET accepting_bookings = ? WHERE id = ?', [value, id]);
   res.json({ accepting_bookings: value });
+}));
+
+// Let faculty change a selection they already saved for this duty. Refused once
+// the duty has allocations: those rooms were built from the current bookings, so
+// reopening edits underneath them would leave the roll-call describing people who
+// are no longer booked. Regenerate or clear the allocation first.
+router.patch('/:id/edit-policy', requireAdmin, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const value = req.body?.allow_edits ? 1 : 0;
+  if (value === 1) {
+    const [[allocated]] = await pool.query(
+      `SELECT COUNT(*) AS n FROM allocations a JOIN slot s ON s.id = a.slot_id WHERE s.duty = ?`,
+      [id]
+    );
+    if (allocated.n > 0) {
+      return res.status(400).json({
+        error: 'This duty already has room allocations. Clear or regenerate them before allowing edits.',
+      });
+    }
+  }
+  await pool.query('UPDATE duties SET allow_edits = ? WHERE id = ?', [value, id]);
+  res.json({ allow_edits: value });
 }));
 
 export default router;

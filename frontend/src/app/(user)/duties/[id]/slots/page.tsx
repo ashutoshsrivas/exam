@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { ArrowLeft, Check, Clock, Lock, Save } from 'lucide-react';
+import { ArrowLeft, Check, Clock, FilePenLine, Lock, Save } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useAuth } from '@/components/auth-provider';
 import { Button } from '@/components/ui/button';
@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 
 type Duty = {
   id: number; title: string; academicsession: string; type: string; accepting_bookings: number;
+  allow_edits: number;
   professor: number; assistantprofessor: number; associateprofessor: number; researchscholar: number;
   specialrole1: number; specialrole2: number; specialrole3: number; specialrole4: number;
 };
@@ -55,6 +56,11 @@ export default function BookSlotsPage() {
   }, [dutyId]);
 
   const isAccepting = duty ? Number(duty.accepting_bookings) === 1 : false;
+  // `locked` means "already saved". Whether that is final depends on the duty:
+  // admins can reopen a duty for edits, and then a saved selection can be
+  // replaced for as long as bookings are still open.
+  const canEdit = duty ? Number(duty.allow_edits) === 1 && isAccepting : false;
+  const readOnly = !isAccepting || (locked && !canEdit);
   // A role with no quota column of its own has no allowance here — the server
   // rejects any selection from it. Don't borrow the Research Scholar column.
   const limitCol = user
@@ -73,7 +79,7 @@ export default function BookSlotsPage() {
   }, [slots]);
 
   function toggle(s: Slot) {
-    if (locked || !isAccepting) return;
+    if (readOnly) return;
     const avail = Math.max(0, s.requirement - s.applicants);
     if (avail === 0 && !selected.has(s.id)) return;
     const next = new Set(selected);
@@ -90,8 +96,13 @@ export default function BookSlotsPage() {
         method: 'POST',
         body: JSON.stringify({ duty: dutyId, slot_ids: Array.from(selected) }),
       });
-      setMessage({ text: 'Preferences saved for this duty.', type: 'success' });
+      setMessage({
+        text: locked ? 'Your selection has been updated.' : 'Preferences saved for this duty.',
+        type: 'success',
+      });
       setLocked(true);
+      // Seat counts moved: the slots just released are free again for everyone.
+      api<{ slots: Slot[] }>(`/api/slots?duty=${dutyId}`).then((s) => setSlots(s.slots)).catch(() => {});
       router.refresh();
     } catch (e) {
       setMessage({ text: (e as Error).message, type: 'error' });
@@ -105,7 +116,7 @@ export default function BookSlotsPage() {
   // A quota of 0 means "this role may not book this duty" server-side, so there
   // is nothing valid to submit — the button stays disabled rather than posting a
   // selection the API will refuse.
-  const canSave = !locked && isAccepting && roleLimit > 0 && selected.size === roleLimit;
+  const canSave = !readOnly && roleLimit > 0 && selected.size === roleLimit;
   const progressPct = roleLimit ? Math.min(100, (selected.size / roleLimit) * 100) : 0;
   const progressTone = progressPct >= 100 ? 'bg-emerald-500' : progressPct > 0 ? 'bg-primary' : 'bg-slate-300';
 
@@ -121,6 +132,7 @@ export default function BookSlotsPage() {
         </div>
         <div className="flex items-center gap-2">
           {locked && <Badge variant="success"><Check className="h-3 w-3" /> Saved</Badge>}
+          {locked && canEdit && <Badge><FilePenLine className="h-3 w-3" /> Editable</Badge>}
           {!isAccepting && <Badge variant="destructive"><Lock className="h-3 w-3" /> Closed</Badge>}
         </div>
       </header>
@@ -141,6 +153,13 @@ export default function BookSlotsPage() {
         </Alert>
       )}
 
+      {locked && canEdit && (
+        <Alert variant="info">
+          <strong>Editing is open for this duty.</strong>{' '}
+          Change your slots below and save again — your current ones are released only when the new selection saves.
+        </Alert>
+      )}
+
       <form onSubmit={save} className="space-y-6">
         {/* Progress panel */}
         <Card className={cn('overflow-hidden', !isAccepting && 'pointer-events-none opacity-70')}>
@@ -155,7 +174,7 @@ export default function BookSlotsPage() {
               </div>
               <Button type="submit" disabled={!canSave || saving} className="group">
                 {saving ? 'Saving…' : <>
-                  <Save className="h-4 w-4" /> Save preferences
+                  <Save className="h-4 w-4" /> {locked ? 'Update preferences' : 'Save preferences'}
                 </>}
               </Button>
             </div>
@@ -165,12 +184,12 @@ export default function BookSlotsPage() {
                 style={{ width: `${progressPct}%` }}
               />
             </div>
-            {!locked && roleLimit > 0 && selected.size !== roleLimit && (
+            {!readOnly && roleLimit > 0 && selected.size !== roleLimit && (
               <p className="mt-3 text-xs text-muted-foreground">
                 Select exactly {roleLimit} slot{roleLimit === 1 ? '' : 's'} to enable saving.
               </p>
             )}
-            {locked && (
+            {locked && !canEdit && (
               <p className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Lock className="h-3 w-3" /> Preferences are locked once saved.
               </p>
@@ -209,7 +228,7 @@ export default function BookSlotsPage() {
                     const avail = Math.max(0, s.requirement - s.applicants);
                     const isSelected = selected.has(s.id);
                     const isFull = avail === 0;
-                    const disabled = locked || !isAccepting || (isFull && !isSelected);
+                    const disabled = readOnly || (isFull && !isSelected);
                     const tone = isFull ? 'destructive' : avail <= s.requirement / 2 ? 'warning' : 'success';
                     return (
                       <button

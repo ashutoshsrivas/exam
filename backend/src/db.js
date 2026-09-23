@@ -52,6 +52,14 @@ export async function ensureSchema() {
     await pool.query("ALTER TABLE duties ADD COLUMN cohort_id INT DEFAULT NULL");
   }
 
+  // Per-duty opt-in to re-editing a saved selection. Bookings are write-once by
+  // default (first come, first served, and allocation is built on them), so this
+  // defaults to 0 and an admin turns it on for the duties they want reopened.
+  const [editsCol] = await pool.query("SHOW COLUMNS FROM duties LIKE 'allow_edits'");
+  if (!editsCol.length) {
+    await pool.query("ALTER TABLE duties ADD COLUMN allow_edits TINYINT(1) NOT NULL DEFAULT 0");
+  }
+
   // Attendance: who was ACTUALLY present in each seat of each room per slot.
   // Distinct from allocations (planned) — this is the ground-truth roll-call.
   await pool.query(`

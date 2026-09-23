@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ArrowRight, BookmarkCheck, Calendar, Clock, Loader2 } from 'lucide-react';
+import { ArrowRight, BookmarkCheck, Calendar, Clock, FilePenLine, Loader2 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -12,7 +12,7 @@ import { Alert } from '@/components/ui/alert';
 type SelectedSlot = { id: number; slottext: string; slottime: string; slotdate: string };
 type Booking = {
   id: number; title: string; academicsession: string; type: string;
-  accepting_bookings: number; createdat: string; selected_slots: SelectedSlot[];
+  accepting_bookings: number; allow_edits: number; createdat: string; selected_slots: SelectedSlot[];
 };
 
 export default function BookingsPage() {
@@ -69,12 +69,15 @@ export default function BookingsPage() {
                       <Badge variant={b.accepting_bookings ? 'success' : 'destructive'}>
                         {b.accepting_bookings ? 'Open' : 'Closed'}
                       </Badge>
+                      {!!b.allow_edits && !!b.accepting_bookings && (
+                        <Badge title="You can still change these slots"><FilePenLine className="h-3 w-3" /> Editable</Badge>
+                      )}
                     </div>
                     <p className="text-sm text-muted-foreground">{b.academicsession} · {b.type}</p>
                   </div>
-                  <Button asChild variant="ghost" size="sm">
+                  <Button asChild variant={b.allow_edits && b.accepting_bookings ? 'outline' : 'ghost'} size="sm">
                     <Link href={`/duties/${b.id}/slots`}>
-                      Details <ArrowRight className="h-3.5 w-3.5" />
+                      {b.allow_edits && b.accepting_bookings ? 'Change slots' : 'Details'} <ArrowRight className="h-3.5 w-3.5" />
                     </Link>
                   </Button>
                 </div>

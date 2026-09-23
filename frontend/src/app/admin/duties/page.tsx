@@ -9,7 +9,7 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { AlertCircle, Lock, LockOpen, Pencil, Plus, Trash2, Users2 } from 'lucide-react';
+import { AlertCircle, FilePenLine, Lock, LockOpen, Pencil, Plus, Trash2, Users2 } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import Link from 'next/link';
@@ -28,6 +28,7 @@ type Duty = {
   specialrole3: number;
   specialrole4: number;
   accepting_bookings: number;
+  allow_edits: number;
   createdat: string;
   cohort_id: number | null;
   cohort_name: string | null;
@@ -113,6 +114,22 @@ export default function DutiesPage() {
     } catch (e) { setMessage({ text: (e as Error).message, type: 'error' }); }
   }
 
+  async function toggleEdits(d: Duty) {
+    try {
+      await api(`/api/duties/${d.id}/edit-policy`, {
+        method: 'PATCH',
+        body: JSON.stringify({ allow_edits: !d.allow_edits }),
+      });
+      setMessage({
+        text: d.allow_edits
+          ? 'Faculty can no longer change a saved selection for this duty.'
+          : 'Faculty can now change their saved selection for this duty.',
+        type: 'success',
+      });
+      await load();
+    } catch (e) { setMessage({ text: (e as Error).message, type: 'error' }); }
+  }
+
   return (
     <>
       {message && <Alert variant={message.type === 'success' ? 'success' : 'destructive'}>{message.text}</Alert>}
@@ -160,9 +177,16 @@ export default function DutiesPage() {
                   )}
                 </TableCell>
                 <TableCell>
-                  {d.accepting_bookings
-                    ? <Badge variant="success">Open</Badge>
-                    : <Badge variant="destructive">Closed</Badge>}
+                  <div className="flex flex-wrap gap-1.5">
+                    {d.accepting_bookings
+                      ? <Badge variant="success">Open</Badge>
+                      : <Badge variant="destructive">Closed</Badge>}
+                    {!!d.allow_edits && (
+                      <Badge title="Faculty may change a selection they already saved">
+                        <FilePenLine className="h-3 w-3" /> Edits on
+                      </Badge>
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell className="text-muted-foreground">{d.createdat ? new Date(d.createdat).toLocaleDateString() : ''}</TableCell>
                 <TableCell>
@@ -170,6 +194,15 @@ export default function DutiesPage() {
                     <Button variant="ghost" size="sm" onClick={() => openEdit(d)} title="Edit"><Pencil className="h-3.5 w-3.5" /></Button>
                     <Button variant="ghost" size="sm" onClick={() => toggle(d)} title={d.accepting_bookings ? 'Close bookings' : 'Open bookings'}>
                       {d.accepting_bookings ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => toggleEdits(d)}
+                      title={d.allow_edits ? 'Stop faculty changing saved selections' : 'Let faculty change saved selections'}
+                      className={d.allow_edits ? 'text-info' : undefined}
+                    >
+                      <FilePenLine className="h-3.5 w-3.5" />
                     </Button>
                     <Button variant="ghost" size="sm" onClick={() => remove(d)} title="Delete" className="text-destructive hover:bg-destructive/10 hover:text-destructive">
                       <Trash2 className="h-3.5 w-3.5" />

@@ -41,7 +41,7 @@ router.get('/', asyncHandler(async (req, res) => {
 // list all of my bookings, grouped by duty
 router.get('/mine', asyncHandler(async (req, res) => {
   const [duties] = await pool.query(
-    `SELECT DISTINCT d.id, d.title, d.academicsession, d.type, d.accepting_bookings, d.createdat
+    `SELECT DISTINCT d.id, d.title, d.academicsession, d.type, d.accepting_bookings, d.allow_edits, d.createdat
      FROM duties d
      INNER JOIN slot s ON s.duty = d.id
      INNER JOIN preferences p ON p.slotid = s.id
@@ -77,7 +77,7 @@ router.post('/', asyncHandler(async (req, res) => {
 
   const [dutyRows] = await pool.query(
     `SELECT professor, assistantprofessor, associateprofessor, researchscholar,
-       specialrole1, specialrole2, specialrole3, specialrole4, accepting_bookings
+       specialrole1, specialrole2, specialrole3, specialrole4, accepting_bookings, allow_edits
      FROM duties WHERE id = ? LIMIT 1`,
     [duty]
   );
@@ -109,7 +109,7 @@ router.post('/', asyncHandler(async (req, res) => {
   // instead of a driver error.
   for (let attempt = 0; ; attempt++) {
     try {
-      return await saveSelection(req, res, { duty, slotIds, roleLimit });
+      return await saveSelection(req, res, { duty, slotIds, roleLimit, allowEdits: Number(dutyRow.allow_edits) === 1 });
     } catch (e) {
       if (RETRYABLE.has(e.code) && attempt < 2) continue;
       throw e;
@@ -119,7 +119,7 @@ router.post('/', asyncHandler(async (req, res) => {
 
 const RETRYABLE = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT']);
 
-async function saveSelection(req, res, { duty, slotIds, roleLimit }) {
+async function saveSelection(req, res, { duty, slotIds, roleLimit, allowEdits }) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -131,9 +131,19 @@ async function saveSelection(req, res, { duty, slotIds, roleLimit }) {
        WHERE p.userid = ? AND s.duty = ? FOR UPDATE`,
       [req.user.id, duty]
     );
-    if (existing.length > 0) {
+    if (existing.length > 0 && !allowEdits) {
       await conn.rollback();
       return res.status(400).json({ error: 'Preferences cannot be changed once saved.' });
+    }
+    // Editing is a replace: drop the old rows now, inside the same transaction
+    // and while holding their locks, so the capacity counts below see the seats
+    // this user is giving up as free and never count them against themselves.
+    // A failure anywhere after this rolls the deletion back with everything else.
+    if (existing.length > 0) {
+      await conn.query(
+        `DELETE p FROM preferences p JOIN slot s ON p.slotid = s.id WHERE p.userid = ? AND s.duty = ?`,
+        [req.user.id, duty]
+      );
     }
 
     // get valid (visible) slots for this duty — hidden slots can't be newly booked
@@ -153,8 +163,9 @@ async function saveSelection(req, res, { duty, slotIds, roleLimit }) {
       return res.status(400).json({ error: 'You are not allowed to select slots for this duty.' });
     }
 
-    // capacity check per selected slot. We hold no rows of our own for this
-    // duty (checked above), so every counted row belongs to somebody else.
+    // capacity check per selected slot. Our own rows for this duty are gone by
+    // now (never saved, or just deleted above), so every counted row belongs to
+    // somebody else.
     // Ascending slot order keeps every booker taking locks in the same
     // sequence, which is what stops two multi-slot saves from deadlocking.
     for (const sid of [...valid].sort((a, b) => a - b)) {
@@ -181,7 +192,7 @@ async function saveSelection(req, res, { duty, slotIds, roleLimit }) {
       await conn.query('INSERT INTO preferences (slotid, userid) VALUES (?, ?)', [sid, req.user.id]);
     }
     await conn.commit();
-    return res.json({ saved: valid.length, role_limit: roleLimit });
+    return res.json({ saved: valid.length, role_limit: roleLimit, replaced: existing.length > 0 });
   } catch (e) {
     await conn.rollback();
     throw e;
