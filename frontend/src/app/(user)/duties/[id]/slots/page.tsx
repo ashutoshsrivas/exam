@@ -127,8 +127,8 @@ export default function BookSlotsPage() {
 
       {isAccepting && roleLimit === 0 && !locked && (
         <Alert variant="warning">
-          <strong>No slots allocated to your role for this duty.</strong>{' '}
-          {user?.role ? `${user.role} has a quota of 0 here.` : ''} Contact your admin if you think this is wrong.
+          <strong>No slots are allocated to you for this duty.</strong>{' '}
+          Contact your admin if you think this is wrong.
         </Alert>
       )}
 

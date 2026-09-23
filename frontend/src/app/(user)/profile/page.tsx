@@ -58,7 +58,6 @@ export default function ProfilePage() {
             </div>
             <div>
               <div className="font-display text-lg font-semibold">{user?.name}</div>
-              <div className="text-sm text-muted-foreground">{user?.role}</div>
             </div>
             <dl className="w-full space-y-1 border-t pt-4 text-left text-sm">
               {user?.employeeid && (

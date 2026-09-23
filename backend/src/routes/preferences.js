@@ -92,7 +92,7 @@ router.post('/', asyncHandler(async (req, res) => {
   const role = userRows[0]?.role || req.user.role;
   const limitColumn = limitColumnFor(role);
   if (!limitColumn) {
-    return res.status(400).json({ error: `Your role (${role}) has no slot quota for this duty.` });
+    return res.status(400).json({ error: 'You have no slot quota for this duty.' });
   }
   // Clamp: a stored negative would otherwise pass both checks below and lift
   // the limit entirely.

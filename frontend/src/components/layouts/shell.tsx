@@ -39,7 +39,7 @@ export function Shell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname() || '';
-  const { user, logout } = useAuth();
+  const { user, isAdmin, logout } = useAuth();
   const [open, setOpen] = React.useState(false);
 
   // Close mobile sidebar on route change
@@ -85,7 +85,8 @@ export function Shell({
           <Avatar name={user?.name} />
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-medium">{user?.name || 'User'}</div>
-            <div className="truncate text-xs text-muted-foreground">{user?.role}</div>
+            {/* Faculty never see their designation anywhere in the UI; the employee ID identifies them instead. */}
+            <div className="truncate text-xs text-muted-foreground">{isAdmin ? user?.role : user?.employeeid}</div>
           </div>
         </div>
 
