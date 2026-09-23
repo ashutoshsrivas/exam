@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { pool } from '../db.js';
-import { signToken, verifyPassword, hashPassword } from '../auth.js';
+import { signToken, verifyPassword, hashPassword, dummyVerify } from '../auth.js';
 import { requireAuth, asyncHandler, loginRateLimit, clearLoginAttempts } from '../middleware.js';
 
 const router = Router();
@@ -20,10 +20,20 @@ router.post('/login', loginRateLimit, asyncHandler(async (req, res) => {
     [identifier, identifier, identifier, identifier, identifier]
   );
   const user = rows[0];
-  if (!user) return res.status(401).json({ error: 'User not found' });
+
+  // One message for both "no such account" and "wrong password". This portal is
+  // for a known roster, so distinguishing them would let anyone confirm which
+  // employee IDs exist. When there is no user we still run a bcrypt comparison
+  // against a throwaway hash, so the response takes the same time either way and
+  // the timing does not answer the question the message refuses to.
+  const INVALID = 'Incorrect employee ID/email or password.';
+  if (!user) {
+    await dummyVerify(password);
+    return res.status(401).json({ error: INVALID });
+  }
 
   const { ok, needsUpgrade } = await verifyPassword(password, user.pass);
-  if (!ok) return res.status(401).json({ error: 'Invalid password' });
+  if (!ok) return res.status(401).json({ error: INVALID });
 
   if (needsUpgrade) {
     const newHash = await hashPassword(password);

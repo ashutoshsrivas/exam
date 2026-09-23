@@ -5,9 +5,15 @@ import './globals.css';
 const sans = Inter({ subsets: ['latin'], variable: '--font-sans', display: 'swap' });
 const display = Plus_Jakarta_Sans({ subsets: ['latin'], variable: '--font-display', display: 'swap' });
 
+const ORG = process.env.NEXT_PUBLIC_ORG_NAME || 'Graphic Era University';
+
 export const metadata: Metadata = {
-  title: 'ExamPanel — Invigilation Duty Management',
-  description: 'Modern slot booking and duty management for academic exams.',
+  title: `Examination Duty Portal — ${ORG}`,
+  description: 'Internal invigilation duty portal. Access is restricted to authorised staff.',
+  // This is a closed system for a known roster; there is nothing here for a
+  // search engine to index, and the login page should not be a discoverable
+  // target.
+  robots: { index: false, follow: false, nocache: true },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
