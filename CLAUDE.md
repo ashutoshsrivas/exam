@@ -20,9 +20,23 @@ cd frontend && npm install && npm run dev    # next dev → :3000
 
 Production: `npm start` in both (`next build` first in `frontend`).
 
-Env files are per-app and copied from the checked-in examples: `backend/.env` (DB creds, `JWT_SECRET`, `CORS_ORIGIN`) and `frontend/.env.local` (`NEXT_PUBLIC_API_URL`).
+Env files are per-app and copied from the checked-in examples: `backend/.env` (DB creds, `JWT_SECRET`, `CORS_ORIGIN`, `TRUST_PROXY`) and `frontend/.env.local` (`NEXT_PUBLIC_API_URL`, plus `NEXT_PUBLIC_ORG_NAME`/`NEXT_PUBLIC_ORG_UNIT` for the sign-in branding). `NEXT_PUBLIC_*` values are inlined at `next build` time, so changing them means rebuilding the frontend.
 
-There is **no test suite and no lint setup** — `frontend`'s `npm run lint` is the stock `next lint` script with no ESLint config present, so it prompts for setup. Typecheck the frontend with `npx tsc --noEmit` in `frontend/`. Verify backend changes by hitting the API (`curl localhost:4000/health`) with a real MySQL instance running.
+The backend **refuses to start** unless `JWT_SECRET` is set, at least the minimum length, and not the `.env.example` placeholder (`jwtSecretProblem()` in `auth.js`). `npm run dev` sets `NODE_ENV=development`, which turns that into a warning. `TRUST_PROXY` must be set behind a reverse proxy, or the login rate limiter buckets every client under the proxy's IP.
+
+`.claude/launch.json` defines `backend` and `frontend` preview servers.
+
+## Deployment
+
+Production is **https://exam-slot.geu.ac.in**. This port went live on 2026-09-21 and replaced the legacy PHP app. Host details:
+
+- AWS EC2 (ap-south-1), **`3.110.55.173`** since the 2026-09-22 resize (it was `3.110.121.43`; the IP changes whenever the instance is stopped, because there is no Elastic IP). Ubuntu 24.04, 2 vCPU / ~4 GB RAM + 1 GB swap, **disk ~87% full**. SSH is `ssh -i exam-slot.pem ubuntu@<ip>`. The key sits in the repo root and is gitignored by `*.pem`, so never commit it.
+- **Deploy with `bash deploy/deploy.sh [ip]`.** It builds the frontend locally (the box is too small for `next build`), rsyncs, swaps `.next` atomically and runs `pm2 startOrReload ecosystem.config.cjs`. `deploy/harden.sh` is the idempotent server setup: MySQL sizing, Apache event MPM + php-fpm, the proxy vhost, pm2, logrotate and the watchdog. Re-run it after a rebuild or resize.
+- **pm2** (`ecosystem.config.cjs`) runs `exam-backend` as **2 cluster instances**, so `pm2 reload` is zero-downtime: `index.js` sends `ready` and drains on SIGINT. `exam-frontend` is a single fork (`next start` is unreliable under cluster mode). The login rate limiter is in-memory, so each backend instance keeps its own counts. A cron watchdog (`/usr/local/bin/exam-watchdog`) reloads a process that is alive but not answering.
+- **Apache 2.4 (event MPM)** terminates TLS (Let's Encrypt cert from certbot). `/etc/apache2/sites-available/exam-slot-le-ssl.conf` proxies `/api/` → :4000 and everything else → :3000 with `retry=0`. It 301s old PHP URLs, and those redirects must be `RewriteRule`s: `RedirectMatch` loses to `ProxyPass`. It serves `/__busy/busy.html`, an auto-refreshing page, on 502/503. `/phpmyadmin` goes through php-fpm. Node's `keepAliveTimeout` must stay above Apache's connection reuse, or Apache gets `Connection reset by peer` 502s.
+- **MySQL 8.0** runs on localhost with the shared `exam` DB. The backend connects as the least-privilege `exam_app` user, and its credentials plus `JWT_SECRET` are in the server-only `~/exam-next/backend/.env`.
+- **Traffic shape**: when bookings open, hundreds of faculty hit the site in minutes, and most of them come through a few campus NAT IPs. `14.139.239.130` alone sent more than half of one rush hour. So never rate-limit by IP alone; the login limiter keys on IP + identifier and has a high per-IP ceiling. Password hashing uses native `bcrypt` (thread pool) and falls back to `bcryptjs`.
+- Backups, the pre-cutover PHP app and the Apache config are in `~/backups`.
 
 ## Architecture
 
@@ -34,7 +48,7 @@ The legacy tables have **no foreign keys**, so deletes must cascade by hand insi
 
 ### Auth
 
-JWT, stateless. `POST /api/auth/login` accepts an `identifier` matched against `name`, `email`, *or* `employeeid`. `backend/src/auth.js#verifyPassword` accepts both legacy PHP sha256 hashes and bcrypt, returning `needsUpgrade` so the login handler transparently re-hashes to bcrypt on first successful legacy login — don't break this dual path.
+JWT, stateless. `POST /api/auth/login` accepts an `identifier` matched against `name`, `email`, *or* `employeeid`. `backend/src/auth.js#verifyPassword` accepts both legacy PHP sha256 hashes and bcrypt, returning `needsUpgrade` so the login handler transparently re-hashes to bcrypt on first successful legacy login — don't break this dual path. Unknown-user and wrong-password failures deliberately return the same message, and the unknown-user branch burns a `dummyVerify()` bcrypt compare so the two can't be told apart by timing either. Keep both properties.
 
 Every route module does `router.use(requireAuth)` (and `requireAdmin` where admin-only) at the top rather than per-handler. Async handlers are wrapped in `asyncHandler` from `backend/src/middleware.js` so throws reach the single error middleware in `index.js`, which returns `{ error }` with `err.status || 500`.
 
@@ -62,5 +76,7 @@ Client-only — every page is `'use client'`, no server components fetch data, n
 Route groups do the gating: `src/app/admin/layout.tsx` and `src/app/(user)/layout.tsx` each wrap children in `<AuthProvider requireRole="admin"|"user">`, which redirects mismatched roles, and render the shared `Shell` with their own nav array. `src/app/page.tsx` just bounces to the right dashboard.
 
 UI is hand-vendored shadcn-style components in `src/components/ui/` (Radix + `cva` + `cn`), themed by HSL CSS variables in `globals.css` and mapped in `tailwind.config.ts` — use the semantic tokens (`primary`, `muted`, `success`, `warning`, `info`) rather than raw Tailwind palette colors. Imports use the `@/*` alias.
+
+**Faculty must never see a designation/role** anywhere in the `(user)` pages, the shared `Shell`, or faculty-facing API error messages. The shell shows the employee ID in its place. `user.role` is still read client-side to pick the quota column, but it is never rendered. Admin screens may show roles.
 
 `UserPicker` (debounced typeahead against `GET /api/users?q=`) is the standard faculty-selection control. `xlsx` is used client-side only, in `src/app/admin/cohorts/[id]/page.tsx`, to parse bulk-import spreadsheets and generate the template before POSTing rows to `/api/cohorts/:id/members/import-users`.
