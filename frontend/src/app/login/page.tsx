@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { GraduationCap, ShieldCheck, ArrowRight, Loader2 } from 'lucide-react';
 import { api, setAuth, AuthUser } from '@/lib/api';
@@ -17,6 +17,15 @@ const UNIT = process.env.NEXT_PUBLIC_ORG_UNIT || 'Examination Cell';
 
 export default function LoginPage() {
   const router = useRouter();
+  // A scan page that needs a login sends people here with ?next=/q/<token>.
+  // Only a path on this site is accepted — never an absolute URL. Read straight
+  // from the URL rather than useSearchParams(): this page is prerendered, and
+  // that hook opts it out of static generation unless it sits under <Suspense>.
+  const [nextPath, setNextPath] = useState('');
+  useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get('next') || '';
+    setNextPath(/^\/[^/\\]/.test(raw) ? raw : '');
+  }, []);
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -32,7 +41,8 @@ export default function LoginPage() {
         body: JSON.stringify({ identifier, password }),
       });
       setAuth(data.token, data.user);
-      if (String(data.user.role).toLowerCase() === 'admin') router.replace('/admin/dashboard');
+      if (nextPath) router.replace(nextPath);
+      else if (String(data.user.role).toLowerCase() === 'admin') router.replace('/admin/dashboard');
       else router.replace('/dashboard');
     } catch (e) {
       setError((e as Error).message);

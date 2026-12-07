@@ -15,6 +15,7 @@ import statsRoutes from './routes/stats.js';
 import cohortsRoutes from './routes/cohorts.js';
 import allocationsRoutes from './routes/allocations.js';
 import attendanceRoutes from './routes/attendance.js';
+import { adminRouter as qrRoutes, publicRouter as qrPublicRoutes } from './routes/qr.js';
 
 // Fail closed: anything other than an explicit development run must have a real
 // signing secret before it accepts a single request.
@@ -51,6 +52,8 @@ app.use('/api/stats', statsRoutes);
 app.use('/api/cohorts', cohortsRoutes);
 app.use('/api/allocations', allocationsRoutes);
 app.use('/api/attendance', attendanceRoutes);
+app.use('/api/qr/public', qrPublicRoutes);
+app.use('/api/qr', qrRoutes);
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {

@@ -1,6 +1,6 @@
 'use client';
 
-import { BarChart3, Briefcase, CalendarRange, ClipboardCheck, DoorOpen, LayoutDashboard, MapPin, Users, Users2 } from 'lucide-react';
+import { BarChart3, Briefcase, CalendarRange, ClipboardCheck, DoorOpen, LayoutDashboard, MapPin, QrCode, Users, Users2 } from 'lucide-react';
 import { AuthProvider, useAuth } from '@/components/auth-provider';
 import { Shell, type NavItem } from '@/components/layouts/shell';
 
@@ -14,6 +14,7 @@ const NAV: NavItem[] = [
   { href: '/admin/allocations', label: 'Allocations', icon: MapPin },
   { href: '/admin/attendance', label: 'Attendance', icon: ClipboardCheck },
   { href: '/admin/reports', label: 'Reports', icon: BarChart3 },
+  { href: '/admin/qr', label: 'QR lookups', icon: QrCode },
 ];
 
 function Inner({ children }: { children: React.ReactNode }) {

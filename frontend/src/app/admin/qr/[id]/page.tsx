@@ -1,0 +1,662 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useParams, useSearchParams } from 'next/navigation';
+import {
+  ArrowLeft, Check, Copy, Crosshair, Download, ExternalLink, Eye, EyeOff, History,
+  KeyRound, Loader2, Lock, MapPin, Printer, RefreshCw, Save, Smartphone, Trash2, Users,
+} from 'lucide-react';
+import { api } from '@/lib/api';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { cn } from '@/lib/utils';
+import {
+  formatDistance, getPosition, publicQrUrl,
+  type QrDataset, type QrScan, type QrScanSummary,
+} from '@/lib/qr';
+
+type Detail = { dataset: QrDataset; rows: { id: number; data: Record<string, string> }[] };
+type ScanLog = { summary: QrScanSummary; scans: QrScan[] };
+
+/** A lat/lng as the form holds it: text, so a half-typed value is not a number yet. */
+const asText = (n: number | null) => (n === null || n === undefined ? '' : String(n));
+const asNum = (t: string) => { const v = Number(t.trim()); return t.trim() === '' || !Number.isFinite(v) ? null : v; };
+
+export default function QrDetailPage() {
+  const params = useParams<{ id: string }>();
+  const id = Number(params?.id);
+  const justCreated = useSearchParams()?.get('created') === '1';
+
+  const [data, setData] = useState<Detail | null>(null);
+  const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(
+    justCreated ? { text: 'QR created. Download the code below and put it where people will scan it.', type: 'success' } : null,
+  );
+  const [saving, setSaving] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [qrPng, setQrPng] = useState('');
+
+  // local, unsaved edits
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [keyCols, setKeyCols] = useState<string[]>([]);
+  const [hiddenCols, setHiddenCols] = useState<string[]>([]);
+  const [requiresLogin, setRequiresLogin] = useState(false);
+  const [published, setPublished] = useState(true);
+  const [trackLocation, setTrackLocation] = useState(false);
+  const [trackDevice, setTrackDevice] = useState(false);
+  const [requireLocation, setRequireLocation] = useState(false);
+  const [refLat, setRefLat] = useState('');
+  const [refLng, setRefLng] = useState('');
+  const [refLabel, setRefLabel] = useState('');
+  const [radius, setRadius] = useState('');
+  const [locating, setLocating] = useState(false);
+
+  const [log, setLog] = useState<ScanLog | null>(null);
+  const [logBusy, setLogBusy] = useState(false);
+
+  const printRef = useRef<HTMLDivElement | null>(null);
+
+  const applyDataset = useCallback((d: QrDataset) => {
+    setTitle(d.title);
+    setDescription(d.description || '');
+    setKeyCols(d.key_cols);
+    setHiddenCols(d.hidden_cols);
+    setRequiresLogin(!!d.requires_login);
+    setPublished(!!d.published);
+    setTrackLocation(!!d.track_location);
+    setTrackDevice(!!d.track_device);
+    setRequireLocation(!!d.require_location);
+    setRefLat(asText(d.ref_lat));
+    setRefLng(asText(d.ref_lng));
+    setRefLabel(d.ref_label || '');
+    setRadius(d.radius_m === null ? '' : String(d.radius_m));
+  }, []);
+
+  const loadLog = useCallback(async () => {
+    setLogBusy(true);
+    try {
+      setLog(await api<ScanLog>(`/api/qr/${id}/scans?limit=200`));
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setLogBusy(false); }
+  }, [id]);
+
+  const load = useCallback(async () => {
+    try {
+      const d = await api<Detail>(`/api/qr/${id}`);
+      setData(d);
+      applyDataset(d.dataset);
+      if (d.dataset.track_location || d.dataset.track_device) loadLog();
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    }
+  }, [id, applyDataset, loadLog]);
+
+  useEffect(() => { if (id) load(); }, [id, load]);
+
+  const scanUrl = data ? publicQrUrl(data.dataset.token) : '';
+
+  // Render the code client-side: it encodes nothing but the scan URL.
+  useEffect(() => {
+    if (!scanUrl) return;
+    let cancelled = false;
+    import('qrcode')
+      .then((QR) => QR.toDataURL(scanUrl, { width: 1024, margin: 2, errorCorrectionLevel: 'M' }))
+      .then((url) => { if (!cancelled) setQrPng(url); })
+      .catch(() => setMessage({ text: 'Could not render the QR image.', type: 'error' }));
+    return () => { cancelled = true; };
+  }, [scanUrl]);
+
+  const dirty = useMemo(() => {
+    if (!data) return false;
+    const d = data.dataset;
+    return title !== d.title
+      || description !== (d.description || '')
+      || JSON.stringify(keyCols) !== JSON.stringify(d.key_cols)
+      || JSON.stringify(hiddenCols) !== JSON.stringify(d.hidden_cols)
+      || requiresLogin !== !!d.requires_login
+      || published !== !!d.published
+      || trackLocation !== !!d.track_location
+      || trackDevice !== !!d.track_device
+      || requireLocation !== !!d.require_location
+      || refLat !== asText(d.ref_lat)
+      || refLng !== asText(d.ref_lng)
+      || refLabel !== (d.ref_label || '')
+      || radius !== (d.radius_m === null ? '' : String(d.radius_m));
+  }, [
+    data, title, description, keyCols, hiddenCols, requiresLogin, published,
+    trackLocation, trackDevice, requireLocation, refLat, refLng, refLabel, radius,
+  ]);
+
+  function toggleKey(col: string) {
+    setKeyCols((cur) => (cur.includes(col) ? cur.filter((c) => c !== col) : [...cur, col]));
+    setHiddenCols((cur) => cur.filter((c) => c !== col));
+  }
+  function toggleHidden(col: string) {
+    if (keyCols.includes(col)) return;
+    setHiddenCols((cur) => (cur.includes(col) ? cur.filter((c) => c !== col) : [...cur, col]));
+  }
+
+  async function save() {
+    setSaving(true);
+    setMessage(null);
+    try {
+      await api(`/api/qr/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: title.trim(),
+          description: description.trim() || null,
+          key_cols: keyCols,
+          hidden_cols: hiddenCols,
+          requires_login: requiresLogin,
+          published,
+          track_location: trackLocation,
+          track_device: trackDevice,
+          require_location: requireLocation,
+          ref_lat: asNum(refLat),
+          ref_lng: asNum(refLng),
+          ref_label: refLabel.trim(),
+          radius_m: asNum(radius),
+        }),
+      });
+      setMessage({ text: 'Saved. The printed code keeps working — only what it shows has changed.', type: 'success' });
+      await load();
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setSaving(false); }
+  }
+
+  function downloadPng() {
+    const a = document.createElement('a');
+    a.href = qrPng;
+    a.download = `${(data?.dataset.title || 'qr').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_')}_qr.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function printPoster() {
+    const html = printRef.current?.innerHTML;
+    if (!html) return;
+    const w = window.open('', '_blank', 'width=820,height=1000');
+    if (!w) return;
+    w.document.write(`<!doctype html><html><head><title>${title}</title><style>
+      body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;color:#0f172a}
+      .card{padding:48px}img{width:360px;height:360px}
+      h1{font-size:28px;margin:24px 0 8px}p{color:#475569;margin:0 0 4px}
+      .hint{margin-top:16px;font-size:14px}
+    </style></head><body><div class="card">${html}</div></body></html>`);
+    w.document.close();
+    w.focus();
+    setTimeout(() => w.print(), 250);
+  }
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(scanUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch { setMessage({ text: 'Could not copy — select the link and copy it manually.', type: 'info' }); }
+  }
+
+  // The reference point is usually "where I am standing right now" — the exam
+  // hall — so capturing it from this browser beats typing coordinates.
+  async function useHere() {
+    setLocating(true);
+    const pos = await getPosition();
+    setLocating(false);
+    if (!pos) {
+      setMessage({ text: 'Could not read this device’s location. Allow location for this site, or type the coordinates.', type: 'error' });
+      return;
+    }
+    setRefLat(pos.coords.latitude.toFixed(6));
+    setRefLng(pos.coords.longitude.toFixed(6));
+    setMessage({ text: `Picked up this device’s location (±${Math.round(pos.coords.accuracy)} m). Save to apply.`, type: 'info' });
+  }
+
+  async function clearLog() {
+    if (!window.confirm('Delete every recorded scan for this QR? The data cannot be recovered.')) return;
+    setLogBusy(true);
+    try {
+      const r = await api<{ deleted: number }>(`/api/qr/${id}/scans`, { method: 'DELETE' });
+      setMessage({ text: `Cleared ${r.deleted} recorded scan${r.deleted === 1 ? '' : 's'}.`, type: 'success' });
+      await loadLog();
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setLogBusy(false); }
+  }
+
+  if (!data) {
+    return <div className="grid place-items-center py-20 text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin" /></div>;
+  }
+
+  const { dataset, rows } = data;
+  const visibleCols = dataset.col_names.filter((c) => !hiddenCols.includes(c));
+
+  return (
+    <>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <Button asChild variant="ghost" size="sm" className="-ml-3 mb-1 text-muted-foreground">
+            <Link href="/admin/qr"><ArrowLeft className="h-4 w-4" /> All QR lookups</Link>
+          </Button>
+          <h1 className="font-display text-2xl font-semibold tracking-tight">{dataset.title}</h1>
+          <p className="text-sm text-muted-foreground">
+            {dataset.row_count ?? rows.length} rows · {dataset.col_names.length} columns
+          </p>
+        </div>
+        <Button onClick={save} disabled={!dirty || saving}>
+          {saving ? <><Loader2 className="h-4 w-4 animate-spin" /> Saving…</> : <><Save className="h-4 w-4" /> Save changes</>}
+        </Button>
+      </header>
+
+      {message && (
+        <Alert variant={message.type === 'success' ? 'success' : message.type === 'error' ? 'destructive' : 'info'}>
+          {message.text}
+        </Alert>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-3">
+        {/* QR */}
+        <Card className="lg:col-span-1">
+          <CardContent className="flex flex-col items-center gap-4 p-6 text-center">
+            <div ref={printRef}>
+              {qrPng ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={qrPng} alt={`QR code for ${dataset.title}`} className="h-52 w-52 rounded-lg border bg-white p-2" />
+              ) : (
+                <div className="grid h-52 w-52 place-items-center rounded-lg border"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>
+              )}
+              <h1 className="mt-3 font-display text-lg font-semibold">{dataset.title}</h1>
+              {dataset.description && <p className="text-sm text-muted-foreground">{dataset.description}</p>}
+              <p className="hint mt-1 text-xs text-muted-foreground">Scan and enter your {dataset.key_cols.join(' or ')}</p>
+            </div>
+
+            <div className="flex w-full flex-col gap-2">
+              <Button onClick={downloadPng} disabled={!qrPng}><Download className="h-4 w-4" /> Download PNG</Button>
+              <div className="grid grid-cols-2 gap-2">
+                <Button variant="outline" onClick={printPoster} disabled={!qrPng}><Printer className="h-4 w-4" /> Print</Button>
+                <Button variant="outline" onClick={copyLink}>
+                  {copied ? <><Check className="h-4 w-4" /> Copied</> : <><Copy className="h-4 w-4" /> Copy link</>}
+                </Button>
+              </div>
+              <a
+                href={scanUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-1 inline-flex items-center justify-center gap-1.5 break-all text-xs text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
+              >
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" /> {scanUrl}
+              </a>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Settings */}
+        <Card className="lg:col-span-2">
+          <CardContent className="space-y-5 p-6">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="t">Title</Label>
+                <Input id="t" value={title} onChange={(e) => setTitle(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="d">Note shown on the scan page</Label>
+                <Input id="d" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Enter your roll number" />
+              </div>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              {[
+                { v: false, icon: Users, label: 'Anyone who scans', hint: 'No login required.' },
+                { v: true, icon: Lock, label: 'Portal users only', hint: 'Scanner must sign in first.' },
+              ].map(({ v, icon: Icon, label, hint }) => (
+                <button
+                  key={String(v)}
+                  type="button"
+                  onClick={() => setRequiresLogin(v)}
+                  className={cn(
+                    'flex items-start gap-3 rounded-xl border p-3 text-left transition-colors',
+                    requiresLogin === v ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'hover:bg-accent',
+                  )}
+                >
+                  <Icon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                  <span>
+                    <span className="block text-sm font-medium">{label}</span>
+                    <span className="block text-xs text-muted-foreground">{hint}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border p-3">
+              <input
+                type="checkbox"
+                checked={published}
+                onChange={(e) => setPublished(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[hsl(var(--primary))]"
+              />
+              <span>
+                <span className="block text-sm font-medium">QR code is active</span>
+                <span className="block text-xs text-muted-foreground">
+                  Turn this off to retire the code without deleting the data — scans then show “no longer active”.
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <h2 className="font-display text-sm font-semibold">Columns</h2>
+              <p className="mb-3 text-xs text-muted-foreground">
+                Keys are what people type in; hidden columns never leave the server on a scan.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {dataset.col_names.map((col) => {
+                  const isKey = keyCols.includes(col);
+                  const isHidden = hiddenCols.includes(col);
+                  return (
+                    <span key={col} className={cn('inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs', isHidden && 'opacity-60')}>
+                      <span className={cn('font-medium', isHidden && 'line-through')}>{col}</span>
+                      <button
+                        type="button"
+                        onClick={() => toggleKey(col)}
+                        title="Use as key"
+                        className={cn('rounded p-0.5 hover:bg-accent', isKey && 'text-primary')}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleHidden(col)}
+                        disabled={isKey}
+                        title={isKey ? 'A key column is always shown' : 'Hide after a scan'}
+                        className={cn('rounded p-0.5 hover:bg-accent disabled:opacity-40', isHidden && 'text-destructive')}
+                      >
+                        {isHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="mt-3 flex flex-wrap gap-1.5 text-xs">
+                <Badge variant="secondary"><KeyRound className="h-3 w-3" /> {keyCols.join(', ') || 'none'}</Badge>
+                <Badge variant="secondary"><Eye className="h-3 w-3" /> {visibleCols.length} shown</Badge>
+                {hiddenCols.length > 0 && <Badge variant="secondary"><EyeOff className="h-3 w-3" /> {hiddenCols.join(', ')}</Badge>}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Tracking */}
+      <Card>
+        <CardContent className="space-y-5 p-6">
+          <div>
+            <h2 className="font-display text-sm font-semibold">Location &amp; device tracking</h2>
+            <p className="text-xs text-muted-foreground">
+              Off by default. When on, the scan page tells the visitor plainly what is being recorded before the browser asks.
+            </p>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border p-3">
+              <input
+                type="checkbox"
+                checked={trackLocation}
+                onChange={(e) => setTrackLocation(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[hsl(var(--primary))]"
+              />
+              <span>
+                <span className="flex items-center gap-1.5 text-sm font-medium"><MapPin className="h-3.5 w-3.5" /> Record location</span>
+                <span className="block text-xs text-muted-foreground">
+                  Each lookup stores where the scanner was, and how far that is from the reference point below.
+                </span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border p-3">
+              <input
+                type="checkbox"
+                checked={trackDevice}
+                onChange={(e) => setTrackDevice(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[hsl(var(--primary))]"
+              />
+              <span>
+                <span className="flex items-center gap-1.5 text-sm font-medium"><Smartphone className="h-3.5 w-3.5" /> Count unique devices</span>
+                <span className="block text-xs text-muted-foreground">
+                  A random id kept in the scanner’s browser. It identifies a browser, not a person.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          {trackLocation && (
+            <div className="space-y-4 rounded-xl border bg-secondary/30 p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="rlabel">Reference point name</Label>
+                  <Input id="rlabel" value={refLabel} onChange={(e) => setRefLabel(e.target.value)} placeholder="Exam hall, Block C" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="rrad">Allowed distance (metres)</Label>
+                  <Input
+                    id="rrad"
+                    type="number"
+                    min={0}
+                    value={radius}
+                    onChange={(e) => setRadius(e.target.value)}
+                    placeholder="Leave empty to only measure"
+                  />
+                </div>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+                <div className="space-y-1.5">
+                  <Label htmlFor="rlat">Latitude</Label>
+                  <Input id="rlat" value={refLat} onChange={(e) => setRefLat(e.target.value)} placeholder="30.274600" inputMode="decimal" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="rlng">Longitude</Label>
+                  <Input id="rlng" value={refLng} onChange={(e) => setRefLng(e.target.value)} placeholder="78.049300" inputMode="decimal" />
+                </div>
+                <Button type="button" variant="outline" onClick={useHere} disabled={locating}>
+                  {locating
+                    ? <><Loader2 className="h-4 w-4 animate-spin" /> Locating…</>
+                    : <><Crosshair className="h-4 w-4" /> Use my location</>}
+                </Button>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={requireLocation}
+                  onChange={(e) => setRequireLocation(e.target.checked)}
+                  className="mt-1 h-4 w-4 accent-[hsl(var(--primary))]"
+                />
+                <span>
+                  <span className="block text-sm font-medium">Location is required</span>
+                  <span className="block text-xs text-muted-foreground">
+                    Someone who blocks location gets nothing back. With this off they still see their row, logged without a position.
+                  </span>
+                </span>
+              </label>
+
+              <p className="text-xs text-muted-foreground">
+                {asNum(refLat) === null || asNum(refLng) === null
+                  ? 'No reference point set yet — scans are logged with their position, but no distance is worked out.'
+                  : asNum(radius) === null
+                    ? 'Distance from the reference point is measured and logged, and nobody is turned away.'
+                    : `Anyone further than ${formatDistance(asNum(radius))} from the reference point is refused.`}
+              </p>
+            </div>
+          )}
+
+          {(trackLocation || trackDevice) && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 font-display text-sm font-semibold">
+                  <History className="h-4 w-4" /> Scan log
+                </h3>
+                <div className="flex gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={loadLog} disabled={logBusy}>
+                    {logBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Refresh
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={clearLog}
+                    disabled={logBusy || !log?.scans.length}
+                    className="text-destructive hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Clear log
+                  </Button>
+                </div>
+              </div>
+
+              {!log ? (
+                <p className="text-sm text-muted-foreground">Loading…</p>
+              ) : log.scans.length === 0 ? (
+                <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">
+                  Nothing recorded yet. Scans show up here as they happen.
+                </p>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {[
+                      { label: 'Scans', value: String(log.summary.scans) },
+                      { label: 'Found a row', value: String(log.summary.found) },
+                      ...(trackDevice ? [{ label: 'Unique devices', value: String(log.summary.devices) }] : []),
+                      ...(trackLocation ? [
+                        { label: 'Out of range', value: String(log.summary.outside) },
+                        { label: 'Nearest', value: formatDistance(log.summary.nearest_m) },
+                        { label: 'Average', value: formatDistance(log.summary.average_m) },
+                        { label: 'Farthest', value: formatDistance(log.summary.farthest_m) },
+                      ] : []),
+                    ].map((t) => (
+                      <div key={t.label} className="rounded-xl border bg-card p-3">
+                        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">{t.label}</p>
+                        <p className="font-display text-lg font-semibold">{t.value}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border">
+                    <Table>
+                      <TableHeader>
+                        <TableRow className="hover:bg-transparent">
+                          <TableHead className="whitespace-nowrap">When</TableHead>
+                          <TableHead className="whitespace-nowrap">Searched for</TableHead>
+                          <TableHead className="whitespace-nowrap">Result</TableHead>
+                          {trackLocation && <TableHead className="whitespace-nowrap">Distance</TableHead>}
+                          {trackLocation && <TableHead className="whitespace-nowrap">Position</TableHead>}
+                          {trackDevice && <TableHead className="whitespace-nowrap">Device</TableHead>}
+                          <TableHead className="whitespace-nowrap">Signed in as</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {log.scans.map((sc) => (
+                          <TableRow key={sc.id}>
+                            <TableCell className="whitespace-nowrap text-xs">
+                              {new Date(sc.scannedat).toLocaleString()}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap font-medium">{sc.key_value || '—'}</TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              <Badge
+                                variant={
+                                  sc.result === 'found' ? 'success'
+                                    : sc.result === 'outside' ? 'destructive'
+                                      : 'secondary'
+                                }
+                              >
+                                {sc.result === 'found' ? 'Found'
+                                  : sc.result === 'not_found' ? 'No match'
+                                    : sc.result === 'outside' ? 'Out of range'
+                                      : 'No location'}
+                              </Badge>
+                            </TableCell>
+                            {trackLocation && (
+                              <TableCell className={cn('whitespace-nowrap', sc.outside_radius === 1 && 'text-destructive')}>
+                                {formatDistance(sc.distance_m)}
+                                {sc.accuracy_m !== null && (
+                                  <span className="ml-1 text-xs text-muted-foreground">±{Math.round(sc.accuracy_m)} m</span>
+                                )}
+                              </TableCell>
+                            )}
+                            {trackLocation && (
+                              <TableCell className="whitespace-nowrap text-xs">
+                                {sc.lat === null || sc.lng === null ? (
+                                  <span className="text-muted-foreground">—</span>
+                                ) : (
+                                  <a
+                                    href={`https://www.google.com/maps?q=${sc.lat},${sc.lng}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-primary underline-offset-2 hover:underline"
+                                  >
+                                    {sc.lat.toFixed(5)}, {sc.lng.toFixed(5)}
+                                  </a>
+                                )}
+                              </TableCell>
+                            )}
+                            {trackDevice && (
+                              <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
+                                {sc.device_id ? sc.device_id.slice(0, 8) : '—'}
+                              </TableCell>
+                            )}
+                            <TableCell className="whitespace-nowrap text-xs">
+                              {sc.user_name || <span className="text-muted-foreground">—</span>}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                  <p className="text-xs text-muted-foreground">Showing the {log.scans.length} most recent scans.</p>
+                </>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Data */}
+      <Card className="overflow-hidden p-0">
+        <div className="flex items-center justify-between border-b bg-secondary/40 px-5 py-3">
+          <h2 className="font-display text-sm font-semibold">Data</h2>
+          <span className="text-xs text-muted-foreground">
+            showing {rows.length} of {dataset.row_count ?? rows.length} rows
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                {dataset.col_names.map((c) => (
+                  <TableHead key={c} className="whitespace-nowrap">
+                    <span className={cn(hiddenCols.includes(c) && 'line-through opacity-60')}>{c}</span>
+                    {keyCols.includes(c) && <KeyRound className="ml-1 inline h-3 w-3 text-primary" />}
+                  </TableHead>
+                ))}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.id}>
+                  {dataset.col_names.map((c) => (
+                    <TableCell key={c} className={cn('whitespace-nowrap', hiddenCols.includes(c) && 'opacity-50')}>
+                      {r.data[c]}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </Card>
+    </>
+  );
+}

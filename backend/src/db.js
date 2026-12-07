@@ -98,6 +98,89 @@ export async function ensureSchema() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
   `);
 
+  // QR lookup sets: a spreadsheet an admin uploads, reachable from a printed QR
+  // code. Rows are stored as JSON because every dataset has its own columns;
+  // qr_row_keys is the lookup index, holding one normalised value per row per
+  // key column (a JSON scan per lookup would not survive a queue at a counter).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS qr_datasets (
+      id INT NOT NULL AUTO_INCREMENT,
+      token VARCHAR(32) NOT NULL,
+      title VARCHAR(255) NOT NULL,
+      description VARCHAR(500) DEFAULT NULL,
+      col_names JSON NOT NULL,
+      key_cols JSON NOT NULL,
+      hidden_cols JSON NOT NULL,
+      requires_login TINYINT(1) NOT NULL DEFAULT 0,
+      published TINYINT(1) NOT NULL DEFAULT 1,
+      created_by INT DEFAULT NULL,
+      createdat TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_qr_token (token)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS qr_rows (
+      id INT NOT NULL AUTO_INCREMENT,
+      dataset_id INT NOT NULL,
+      row_index INT NOT NULL DEFAULT 0,
+      data JSON NOT NULL,
+      PRIMARY KEY (id),
+      KEY idx_qr_rows_ds (dataset_id, row_index)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS qr_row_keys (
+      id INT NOT NULL AUTO_INCREMENT,
+      dataset_id INT NOT NULL,
+      row_id INT NOT NULL,
+      col_name VARCHAR(190) NOT NULL,
+      key_value VARCHAR(190) NOT NULL,
+      PRIMARY KEY (id),
+      KEY idx_qr_lookup (dataset_id, key_value),
+      KEY idx_qr_keys_row (row_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+  `);
+
+  // Optional per-QR tracking: where a scan happened and which device made it.
+  // Off by default — a QR records only what its admin switched on.
+  for (const [col, ddl] of [
+    ['track_location', 'ALTER TABLE qr_datasets ADD COLUMN track_location TINYINT(1) NOT NULL DEFAULT 0'],
+    ['track_device', 'ALTER TABLE qr_datasets ADD COLUMN track_device TINYINT(1) NOT NULL DEFAULT 0'],
+    ['require_location', 'ALTER TABLE qr_datasets ADD COLUMN require_location TINYINT(1) NOT NULL DEFAULT 0'],
+    ['ref_lat', 'ALTER TABLE qr_datasets ADD COLUMN ref_lat DECIMAL(10,7) DEFAULT NULL'],
+    ['ref_lng', 'ALTER TABLE qr_datasets ADD COLUMN ref_lng DECIMAL(10,7) DEFAULT NULL'],
+    ['ref_label', 'ALTER TABLE qr_datasets ADD COLUMN ref_label VARCHAR(190) DEFAULT NULL'],
+    ['radius_m', 'ALTER TABLE qr_datasets ADD COLUMN radius_m INT DEFAULT NULL'],
+  ]) {
+    const [has] = await pool.query('SHOW COLUMNS FROM qr_datasets LIKE ?', [col]);
+    if (!has.length) await pool.query(ddl);
+  }
+
+  // One row per lookup attempt on a tracked QR. distance_m is computed on the
+  // server from the saved reference point, so a phone cannot report a
+  // flattering distance of its own.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS qr_scans (
+      id INT NOT NULL AUTO_INCREMENT,
+      dataset_id INT NOT NULL,
+      row_id INT DEFAULT NULL,
+      key_value VARCHAR(190) DEFAULT NULL,
+      device_id VARCHAR(64) DEFAULT NULL,
+      user_id INT DEFAULT NULL,
+      lat DECIMAL(10,7) DEFAULT NULL,
+      lng DECIMAL(10,7) DEFAULT NULL,
+      accuracy_m INT DEFAULT NULL,
+      distance_m INT DEFAULT NULL,
+      outside_radius TINYINT(1) DEFAULT NULL,
+      result VARCHAR(16) NOT NULL DEFAULT 'found',
+      scannedat TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY idx_qr_scans_ds (dataset_id, scannedat),
+      KEY idx_qr_scans_device (dataset_id, device_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+  `);
+
   // preferences carries no constraint in the legacy schema, so a retry or a
   // concurrent save could store the same user twice for one slot — which would
   // then double-count against slot.requirement. Collapse any existing duplicates

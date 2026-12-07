@@ -63,6 +63,18 @@ Role check is always `String(role).toLowerCase() === 'admin'`; everyone else is 
 5. **Allocations** (`routes/allocations.js`) assign who invigilates where. `allocateSlot()` sorts faculty by lifetime reserved count *descending* so previously-reserved people get rooms first, spills the tail into `room_id = NULL` ("reserved"/backup), then interleaves by role across a round-robin of room capacity so rooms get a mixed roster. Regenerating reads the reserved history *before* deleting the duty's old rows.
 6. **Attendance** (`routes/attendance.js`) is the separate ground-truth roll-call, keyed `(slot_id, room_id, seat_index)` with a second unique key preventing a user from appearing twice in a slot (returns 409 naming the conflicting seat).
 
+### QR lookups
+
+`routes/qr.js` is self-contained and **outside the cohort/duty model** — it is a spreadsheet published behind a QR code. It exports two routers, mounted as `/api/qr` (admin only) and `/api/qr/public` (no auth), and owns four tables created by `ensureSchema()`: `qr_datasets`, `qr_rows` (one JSON blob per row), `qr_row_keys` (the normalised lookup index) and `qr_scans` (the tracking log).
+
+- A row is stored once as JSON; `qr_row_keys` holds one normalised (trimmed, lower-cased) entry per key column per row, so lookups hit `idx_qr_lookup (dataset_id, key_value)` instead of scanning JSON. **Changing `key_cols` must rebuild that index inside the same transaction** — `PATCH /:id` does.
+- `hidden_cols` are stripped server-side in the lookup response; they are never sent to a scanner. A key column can never be hidden (both create and patch enforce it).
+- `requires_login` is chosen per QR at creation. `published = 0` retires a code without deleting data.
+- Tracking is per QR and off by default: `track_location` records a position and the haversine distance from `(ref_lat, ref_lng)`, `track_device` counts a random id the scan page keeps in `localStorage`, `require_location` refuses a lookup with no fix, and `radius_m` refuses one that is too far (403, with the distance). Clearing the reference point clears the radius — never a radius around nowhere. `coord()` must keep rejecting `null`/`''`/booleans: `Number(null)` is 0, which would silently pin the reference point to 0°,0°.
+- Every lookup is logged whatever its outcome (`found`, `not_found`, `outside`, `no_location`), and a failed log write never costs someone their lookup.
+- mysql2 returns JSON columns **already parsed**, so `parseJson()` returns an object as-is rather than calling `JSON.parse` on it.
+- Frontend: `/admin/qr` (list), `/admin/qr/new` (upload → pick keys/hidden → access), `/admin/qr/[id]` (QR PNG via `qrcode`, settings, tracking, scan log) and the public `/q/[token]`, which sits outside both route groups — no `AuthProvider`, no `Shell`. `qrcode` and `xlsx` are both lazily imported.
+
 Reports (`routes/reports.js`) share one `runReport(type, dutyId, slotId)` switch; `?csv=1` streams the same rows through `utils/csv.js` instead of JSON. `duty_not_opted` is scoped to the duty's cohort — "did not opt" is only meaningful for people who could have. Note `preferences.userid` is nullable, so use `NOT EXISTS`, never `NOT IN` (a single NULL makes `NOT IN` return nothing at all).
 
 Quota columns and `rooms.need` are clamped to whole non-negative counts on write, and read back through `Math.max(0, …)`: a stored negative used to satisfy neither branch of the preference check and silently removed the limit.
