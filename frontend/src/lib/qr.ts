@@ -90,20 +90,31 @@ export function publicQrUrl(token: string) {
   return `${origin}/q/${token}`;
 }
 
+/** The columns a re-upload brings with it, when the new sheet is not shaped like
+ *  the old one. Only accepted alongside a replace. */
+export type SheetShape = { col_names: string[]; key_cols: string[]; hidden_cols: string[] };
+
 /** Rows go up in chunks — a few thousand rows do not fit in one request body.
- *  The first chunk replaces whatever the dataset held before. */
+ *  By default the first chunk replaces whatever the dataset held before; pass
+ *  `replace: false` to append. A `shape` re-declares the columns, which the
+ *  server only honours on a replace. The QR token is never touched, so a code
+ *  that is already printed and stuck on a wall keeps working. */
 export async function uploadRows(
   datasetId: number,
   rows: SheetRow[],
   onProgress?: (done: number, total: number) => void,
-  chunkSize = 300,
+  opts: { chunkSize?: number; replace?: boolean; shape?: SheetShape } = {},
 ) {
+  const { chunkSize = 300, replace = true, shape } = opts;
   let done = 0;
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
+    const first = i === 0;
     await api(`/api/qr/${datasetId}/rows`, {
       method: 'POST',
-      body: JSON.stringify({ rows: chunk, replace: i === 0 }),
+      // The shape rides along with the replacing chunk only: later chunks read
+      // the columns the server has just stored.
+      body: JSON.stringify({ rows: chunk, replace: first && replace, ...(first && shape ? shape : {}) }),
     });
     done += chunk.length;
     onProgress?.(done, rows.length);

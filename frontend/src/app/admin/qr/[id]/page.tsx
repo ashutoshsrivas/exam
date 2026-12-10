@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import {
-  ArrowLeft, Check, Copy, Crosshair, Download, ExternalLink, Eye, EyeOff, History,
-  KeyRound, Loader2, Lock, MapPin, Printer, RefreshCw, Save, Smartphone, Trash2, Users,
+  ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Crosshair, Download, ExternalLink,
+  Eye, EyeOff, History, KeyRound, Loader2, Lock, MapPin, Pencil, Plus, Printer,
+  RefreshCw, Save, Search, Smartphone, Trash2, Upload, Users,
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { Button } from '@/components/ui/button';
@@ -15,13 +16,19 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import {
-  formatDistance, getPosition, publicQrUrl,
-  type QrDataset, type QrScan, type QrScanSummary,
+  formatDistance, getPosition, parseSheet, publicQrUrl, uploadRows,
+  type QrDataset, type QrScan, type QrScanSummary, type SheetRow,
 } from '@/lib/qr';
 
-type Detail = { dataset: QrDataset; rows: { id: number; data: Record<string, string> }[] };
+type Row = { id: number; data: Record<string, string> };
+type Detail = { dataset: QrDataset; rows: Row[]; matching?: number };
+/** A sheet parsed and waiting for the admin to confirm it replaces the old data. */
+type Incoming = { name: string; columns: string[]; rows: SheetRow[]; keys: string[]; hidden: string[] };
+
+const PAGE = 50;
 type ScanLog = { summary: QrScanSummary; scans: QrScan[] };
 
 /** A lat/lng as the form holds it: text, so a half-typed value is not a number yet. */
@@ -60,6 +67,24 @@ export default function QrDetailPage() {
   const [log, setLog] = useState<ScanLog | null>(null);
   const [logBusy, setLogBusy] = useState(false);
 
+  // The data table is paged and searched on the server: a QR can hold 20,000
+  // rows, which is far too many to filter in the browser.
+  const [rows, setRows] = useState<Row[]>([]);
+  const [matching, setMatching] = useState(0);
+  const [rowCount, setRowCount] = useState(0);
+  const [search, setSearch] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [rowsBusy, setRowsBusy] = useState(false);
+
+  // One row being added or edited. id === null means "new".
+  const [draft, setDraft] = useState<{ id: number | null; data: Record<string, string> } | null>(null);
+  const [draftBusy, setDraftBusy] = useState(false);
+
+  // A replacement sheet, parsed and awaiting confirmation.
+  const [incoming, setIncoming] = useState<Incoming | null>(null);
+  const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
   const printRef = useRef<HTMLDivElement | null>(null);
 
   const applyDataset = useCallback((d: QrDataset) => {
@@ -87,11 +112,27 @@ export default function QrDetailPage() {
     } finally { setLogBusy(false); }
   }, [id]);
 
+  const loadRows = useCallback(async (q: string, off: number) => {
+    setRowsBusy(true);
+    try {
+      const d = await api<Detail>(
+        `/api/qr/${id}?limit=${PAGE}&offset=${off}&q=${encodeURIComponent(q)}`);
+      setRows(d.rows);
+      setMatching(d.matching ?? d.rows.length);
+      setRowCount(d.dataset.row_count ?? d.rows.length);
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setRowsBusy(false); }
+  }, [id]);
+
   const load = useCallback(async () => {
     try {
-      const d = await api<Detail>(`/api/qr/${id}`);
+      // Rows come from loadRows, which owns the search and the paging — this
+      // call only needs the dataset, so it asks for the smallest page.
+      const d = await api<Detail>(`/api/qr/${id}?limit=1`);
       setData(d);
       applyDataset(d.dataset);
+      setRowCount(d.dataset.row_count ?? 0);
       if (d.dataset.track_location || d.dataset.track_device) loadLog();
     } catch (e) {
       setMessage({ text: (e as Error).message, type: 'error' });
@@ -99,6 +140,13 @@ export default function QrDetailPage() {
   }, [id, applyDataset, loadLog]);
 
   useEffect(() => { if (id) load(); }, [id, load]);
+
+  // Typing in the search box re-queries after a pause, and always from page one.
+  useEffect(() => {
+    if (!id) return;
+    const t = setTimeout(() => { setOffset(0); loadRows(search, 0); }, 250);
+    return () => clearTimeout(t);
+  }, [id, search, loadRows]);
 
   const scanUrl = data ? publicQrUrl(data.dataset.token) : '';
 
@@ -232,11 +280,114 @@ export default function QrDetailPage() {
     } finally { setLogBusy(false); }
   }
 
+  // --- row editing ---------------------------------------------------------
+  const blankRow = () => Object.fromEntries((data?.dataset.col_names || []).map((c) => [c, '']));
+
+  async function saveDraft() {
+    if (!draft) return;
+    setDraftBusy(true);
+    setMessage(null);
+    try {
+      if (draft.id === null) {
+        // Appending reuses the bulk endpoint: same validation, same indexing.
+        await api(`/api/qr/${id}/rows`, { method: 'POST', body: JSON.stringify({ rows: [draft.data] }) });
+        setMessage({ text: 'Row added.', type: 'success' });
+      } else {
+        await api(`/api/qr/${id}/rows/${draft.id}`, { method: 'PATCH', body: JSON.stringify({ data: draft.data }) });
+        setMessage({ text: 'Row updated. A scan finds the new values straight away.', type: 'success' });
+      }
+      setDraft(null);
+      await Promise.all([load(), loadRows(search, offset)]);
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setDraftBusy(false); }
+  }
+
+  async function deleteRow(row: Row) {
+    const first = data?.dataset.key_cols.map((c) => row.data[c]).filter(Boolean).join(' / ') || 'this row';
+    if (!window.confirm(`Delete ${first}? It will no longer be found by a scan.`)) return;
+    try {
+      await api(`/api/qr/${id}/rows/${row.id}`, { method: 'DELETE' });
+      setMessage({ text: 'Row deleted.', type: 'success' });
+      await Promise.all([load(), loadRows(search, offset)]);
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    }
+  }
+
+  async function deleteAllRows() {
+    if (!window.confirm(
+      `Delete all ${rowCount} rows from “${data?.dataset.title}”?\n\n`
+      + 'The QR code, its link and all its settings stay exactly as they are, so you can upload a new sheet into it. '
+      + 'The rows themselves cannot be recovered.',
+    )) return;
+    try {
+      const r = await api<{ deleted: number }>(`/api/qr/${id}/rows`, { method: 'DELETE' });
+      setMessage({ text: `Removed ${r.deleted} rows. The QR code still works — upload a sheet to fill it again.`, type: 'success' });
+      setSearch('');
+      setOffset(0);
+      await Promise.all([load(), loadRows('', 0)]);
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    }
+  }
+
+  // --- replacing the data wholesale ----------------------------------------
+  async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';                       // so the same file can be picked twice
+    if (!file || !data) return;
+    setMessage(null);
+    try {
+      const { columns, rows: parsed } = await parseSheet(file);
+      // Carry the old decisions across wherever the column still exists; a
+      // column the new sheet does not have simply cannot stay a key.
+      const keys = data.dataset.key_cols.filter((c) => columns.includes(c));
+      const hidden = data.dataset.hidden_cols.filter((c) => columns.includes(c));
+      setIncoming({ name: file.name, columns, rows: parsed, keys, hidden });
+    } catch (err) {
+      setMessage({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  function toggleIncomingKey(col: string) {
+    setIncoming((cur) => cur && ({
+      ...cur,
+      keys: cur.keys.includes(col) ? cur.keys.filter((c) => c !== col) : [...cur.keys, col],
+      hidden: cur.hidden.filter((c) => c !== col),
+    }));
+  }
+  function toggleIncomingHidden(col: string) {
+    setIncoming((cur) => cur && (cur.keys.includes(col) ? cur : {
+      ...cur,
+      hidden: cur.hidden.includes(col) ? cur.hidden.filter((c) => c !== col) : [...cur.hidden, col],
+    }));
+  }
+
+  async function confirmReplace() {
+    if (!incoming) return;
+    setUploading({ done: 0, total: incoming.rows.length });
+    setMessage(null);
+    try {
+      await uploadRows(id, incoming.rows, (done, total) => setUploading({ done, total }), {
+        replace: true,
+        shape: { col_names: incoming.columns, key_cols: incoming.keys, hidden_cols: incoming.hidden },
+      });
+      setIncoming(null);
+      setSearch('');
+      setOffset(0);
+      setMessage({ text: `Replaced the data with ${incoming.rows.length} rows from ${incoming.name}. The QR code is unchanged — no need to reprint it.`, type: 'success' });
+      await Promise.all([load(), loadRows('', 0)]);
+    } catch (e) {
+      setMessage({ text: (e as Error).message, type: 'error' });
+    } finally { setUploading(null); }
+  }
+
   if (!data) {
     return <div className="grid place-items-center py-20 text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin" /></div>;
   }
 
-  const { dataset, rows } = data;
+  const { dataset } = data;
   const visibleCols = dataset.col_names.filter((c) => !hiddenCols.includes(c));
 
   return (
@@ -248,7 +399,7 @@ export default function QrDetailPage() {
           </Button>
           <h1 className="font-display text-2xl font-semibold tracking-tight">{dataset.title}</h1>
           <p className="text-sm text-muted-foreground">
-            {dataset.row_count ?? rows.length} rows · {dataset.col_names.length} columns
+            {rowCount} rows · {dataset.col_names.length} columns
           </p>
         </div>
         <Button onClick={save} disabled={!dirty || saving}>
@@ -625,38 +776,269 @@ export default function QrDetailPage() {
 
       {/* Data */}
       <Card className="overflow-hidden p-0">
-        <div className="flex items-center justify-between border-b bg-secondary/40 px-5 py-3">
-          <h2 className="font-display text-sm font-semibold">Data</h2>
-          <span className="text-xs text-muted-foreground">
-            showing {rows.length} of {dataset.row_count ?? rows.length} rows
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-secondary/40 px-5 py-3">
+          <div className="flex items-center gap-2">
+            <h2 className="font-display text-sm font-semibold">Data</h2>
+            {rowsBusy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+          </div>
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+            <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search any cell"
+                className="h-9 pl-8"
+                autoComplete="off"
+              />
+            </div>
+            <Button size="sm" variant="outline" onClick={() => setDraft({ id: null, data: blankRow() })}>
+              <Plus className="h-3.5 w-3.5" /> Add row
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => fileRef.current?.click()}>
+              <Upload className="h-3.5 w-3.5" /> Replace data
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={deleteAllRows}
+              disabled={!rowCount}
+              className="text-destructive hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete all
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              onChange={pickFile}
+              className="hidden"
+            />
+          </div>
         </div>
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                {dataset.col_names.map((c) => (
-                  <TableHead key={c} className="whitespace-nowrap">
-                    <span className={cn(hiddenCols.includes(c) && 'line-through opacity-60')}>{c}</span>
-                    {keyCols.includes(c) && <KeyRound className="ml-1 inline h-3 w-3 text-primary" />}
-                  </TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.id}>
-                  {dataset.col_names.map((c) => (
-                    <TableCell key={c} className={cn('whitespace-nowrap', hiddenCols.includes(c) && 'opacity-50')}>
-                      {r.data[c]}
-                    </TableCell>
+
+        {rowCount === 0 && !search ? (
+          <div className="p-10 text-center">
+            <p className="text-sm font-medium">This QR has no data in it.</p>
+            <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
+              The code itself still works — anyone scanning it is told there is no record. Upload a sheet or add rows by hand,
+              and it starts answering again without being reprinted.
+            </p>
+            <Button className="mt-4" onClick={() => fileRef.current?.click()}><Upload className="h-4 w-4" /> Upload a sheet</Button>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    {dataset.col_names.map((c) => (
+                      <TableHead key={c} className="whitespace-nowrap">
+                        <span className={cn(hiddenCols.includes(c) && 'line-through opacity-60')}>{c}</span>
+                        {keyCols.includes(c) && <KeyRound className="ml-1 inline h-3 w-3 text-primary" />}
+                      </TableHead>
+                    ))}
+                    <TableHead className="w-0" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.length === 0 ? (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell colSpan={dataset.col_names.length + 1} className="py-10 text-center text-sm text-muted-foreground">
+                        Nothing matches “{search}”.
+                      </TableCell>
+                    </TableRow>
+                  ) : rows.map((r) => (
+                    <TableRow key={r.id}>
+                      {dataset.col_names.map((c) => (
+                        <TableCell key={c} className={cn('whitespace-nowrap', hiddenCols.includes(c) && 'opacity-50')}>
+                          {r.data[c]}
+                        </TableCell>
+                      ))}
+                      <TableCell className="whitespace-nowrap text-right">
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8"
+                            title="Edit this row"
+                            onClick={() => setDraft({ id: r.id, data: { ...blankRow(), ...r.data } })}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8 text-destructive hover:text-destructive"
+                            title="Delete this row"
+                            onClick={() => deleteRow(r)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
+                </TableBody>
+              </Table>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3 text-xs text-muted-foreground">
+              <span>
+                {matching === 0
+                  ? 'No rows'
+                  : `${offset + 1}–${Math.min(offset + rows.length, matching)} of ${matching}`}
+                {search ? ` matching · ${rowCount} in total` : ' rows'}
+              </span>
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset === 0 || rowsBusy}
+                  onClick={() => { const o = Math.max(0, offset - PAGE); setOffset(o); loadRows(search, o); }}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset + rows.length >= matching || rowsBusy}
+                  onClick={() => { const o = offset + PAGE; setOffset(o); loadRows(search, o); }}
+                >
+                  Next <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
       </Card>
+
+      {/* Add / edit one row */}
+      <Dialog open={!!draft} onOpenChange={(o) => { if (!o) setDraft(null); }}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{draft?.id === null ? 'Add a row' : 'Edit row'}</DialogTitle>
+            <DialogDescription>
+              Key columns are marked — at least one of them has to hold a value, or a scan can never find this row.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {dataset.col_names.map((c) => (
+              <div key={c} className="space-y-1.5">
+                <Label htmlFor={`f-${c}`} className="flex items-center gap-1.5">
+                  {c}
+                  {keyCols.includes(c) && <KeyRound className="h-3 w-3 text-primary" />}
+                  {hiddenCols.includes(c) && <EyeOff className="h-3 w-3 text-muted-foreground" />}
+                </Label>
+                <Input
+                  id={`f-${c}`}
+                  value={draft?.data[c] ?? ''}
+                  onChange={(e) => setDraft((cur) => cur && { ...cur, data: { ...cur.data, [c]: e.target.value } })}
+                />
+              </div>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDraft(null)} disabled={draftBusy}>Cancel</Button>
+            <Button onClick={saveDraft} disabled={draftBusy}>
+              {draftBusy
+                ? <><Loader2 className="h-4 w-4 animate-spin" /> Saving…</>
+                : draft?.id === null ? <><Plus className="h-4 w-4" /> Add row</> : <><Save className="h-4 w-4" /> Save row</>}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Replace every row from a new sheet */}
+      <Dialog open={!!incoming} onOpenChange={(o) => { if (!o && !uploading) setIncoming(null); }}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Replace the data in this QR</DialogTitle>
+            <DialogDescription>
+              {incoming?.rows.length} rows from {incoming?.name} will replace all {rowCount} rows currently in it.
+              The QR code, its link and its settings do not change, so a code already printed keeps working.
+            </DialogDescription>
+          </DialogHeader>
+
+          {incoming && (
+            <div className="space-y-4">
+              {JSON.stringify(incoming.columns) !== JSON.stringify(dataset.col_names) && (
+                <Alert variant="warning">
+                  This sheet has different columns from the one in the QR now. Check the keys below before replacing.
+                </Alert>
+              )}
+
+              <div>
+                <p className="mb-2 text-xs text-muted-foreground">
+                  Keys are what people type in; hidden columns never leave the server on a scan.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {incoming.columns.map((col) => {
+                    const isKey = incoming.keys.includes(col);
+                    const isHidden = incoming.hidden.includes(col);
+                    return (
+                      <span key={col} className={cn('inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs', isHidden && 'opacity-60')}>
+                        <span className={cn('font-medium', isHidden && 'line-through')}>{col}</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleIncomingKey(col)}
+                          title="Use as key"
+                          className={cn('rounded p-0.5 hover:bg-accent', isKey && 'text-primary')}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleIncomingHidden(col)}
+                          disabled={isKey}
+                          title={isKey ? 'A key column is always shown' : 'Hide after a scan'}
+                          className={cn('rounded p-0.5 hover:bg-accent disabled:opacity-40', isHidden && 'text-destructive')}
+                        >
+                          {isHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="hover:bg-transparent">
+                      {incoming.columns.map((c) => <TableHead key={c} className="whitespace-nowrap">{c}</TableHead>)}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {incoming.rows.slice(0, 5).map((r, i) => (
+                      <TableRow key={i}>
+                        {incoming.columns.map((c) => <TableCell key={c} className="whitespace-nowrap">{r[c]}</TableCell>)}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {uploading && (
+                <p className="text-sm text-muted-foreground">
+                  Uploading {uploading.done} of {uploading.total} rows…
+                </p>
+              )}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIncoming(null)} disabled={!!uploading}>Cancel</Button>
+            <Button onClick={confirmReplace} disabled={!!uploading || !incoming?.keys.length}>
+              {uploading
+                ? <><Loader2 className="h-4 w-4 animate-spin" /> Replacing…</>
+                : !incoming?.keys.length ? 'Choose at least one key'
+                  : <><Upload className="h-4 w-4" /> Replace {incoming?.rows.length} rows</>}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
     </>
   );
 }

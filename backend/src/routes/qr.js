@@ -55,6 +55,42 @@ function coord(v, limit) {
   return Number.isFinite(n) && Math.abs(n) <= limit ? n : null;
 }
 
+// Which columns exist, which are keys, which are hidden: the same rules on
+// create and on a re-upload that brings a differently shaped sheet.
+function readShape(body) {
+  const columns = cleanList(body?.col_names);
+  if (!columns.length) return { error: 'The sheet has no columns.' };
+  if (columns.length > MAX_COLS) return { error: `Too many columns (limit ${MAX_COLS}).` };
+  if (new Set(columns).size !== columns.length) {
+    return { error: 'Column names must be unique — rename the duplicates in the sheet.' };
+  }
+  // Keys and hidden columns must name real columns, and a key cannot be hidden:
+  // people have to be able to type it, and it is echoed back on a match.
+  const known = new Set(columns);
+  const keyCols = cleanList(body?.key_cols).filter((c) => known.has(c));
+  const hiddenCols = cleanList(body?.hidden_cols).filter((c) => known.has(c) && !keyCols.includes(c));
+  if (!keyCols.length) return { error: 'Choose at least one column to use as a key.' };
+  return { columns, keyCols, hiddenCols };
+}
+
+// One row's entries in the lookup index. A row whose key cells are all blank
+// gets none, and is simply never found — that is checked where rows are edited.
+function keyRowsFor(datasetId, rowId, keyCols, data) {
+  const out = [];
+  for (const col of keyCols) {
+    const key = normalizeKey(data[col]);
+    if (key) out.push([datasetId, rowId, col, key]);
+  }
+  return out;
+}
+
+// Keep only the declared columns, in the declared order, as trimmed strings.
+function shapeRow(columns, raw) {
+  const data = {};
+  for (const col of columns) data[col] = String(raw?.[col] ?? '').trim();
+  return data;
+}
+
 function shapeDataset(row) {
   return {
     id: row.id,
@@ -94,20 +130,10 @@ adminRouter.get('/', asyncHandler(async (_req, res) => {
 adminRouter.post('/', asyncHandler(async (req, res) => {
   const title = String(req.body?.title || '').trim();
   const description = String(req.body?.description || '').trim() || null;
-  const columns = cleanList(req.body?.col_names);
   if (!title) return res.status(400).json({ error: 'Title is required.' });
-  if (!columns.length) return res.status(400).json({ error: 'The sheet has no columns.' });
-  if (columns.length > MAX_COLS) return res.status(400).json({ error: `Too many columns (limit ${MAX_COLS}).` });
-  if (new Set(columns).size !== columns.length) {
-    return res.status(400).json({ error: 'Column names must be unique — rename the duplicates in the sheet.' });
-  }
-
-  // Keys and hidden columns must name real columns, and a key cannot be hidden:
-  // people have to be able to type it, and it is echoed back on a match.
-  const known = new Set(columns);
-  const keyCols = cleanList(req.body?.key_cols).filter((c) => known.has(c));
-  const hiddenCols = cleanList(req.body?.hidden_cols).filter((c) => known.has(c) && !keyCols.includes(c));
-  if (!keyCols.length) return res.status(400).json({ error: 'Choose at least one column to use as a key.' });
+  const shape = readShape(req.body);
+  if (shape.error) return res.status(400).json({ error: shape.error });
+  const { columns, keyCols, hiddenCols } = shape;
 
   const [r] = await pool.query(
     `INSERT INTO qr_datasets (token, title, description, col_names, key_cols, hidden_cols, requires_login, published, created_by)
@@ -128,12 +154,29 @@ adminRouter.get('/:id', asyncHandler(async (req, res) => {
   if (!row) return res.status(404).json({ error: 'QR not found.' });
   const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
   const offset = Math.max(0, Number(req.query.offset) || 0);
+
+  // Search matches cell values only. The column names sit in the same JSON
+  // object, so matching those would return every row for a search like "room".
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+  const where = q
+    ? "dataset_id = ? AND LOWER(CAST(JSON_EXTRACT(data, '$.*') AS CHAR)) LIKE ?"
+    : 'dataset_id = ?';
+  const args = q ? [id, like] : [id];
+
+  const [[{ n: matching }]] = await pool.query(`SELECT COUNT(*) AS n FROM qr_rows WHERE ${where}`, args);
   const [rows] = await pool.query(
-    'SELECT id, row_index, data FROM qr_rows WHERE dataset_id = ? ORDER BY row_index LIMIT ? OFFSET ?',
-    [id, limit, offset]
+    `SELECT id, row_index, data FROM qr_rows WHERE ${where} ORDER BY row_index LIMIT ? OFFSET ?`,
+    [...args, limit, offset]
   );
   // Admins see every column, hidden ones included — hiding is about scanners.
-  res.json({ dataset: shapeDataset(row), rows: rows.map((r) => ({ id: r.id, data: parseJson(r.data, {}) })) });
+  res.json({
+    dataset: shapeDataset(row),
+    rows: rows.map((r) => ({ id: r.id, data: parseJson(r.data, {}) })),
+    matching,
+    limit,
+    offset,
+  });
 }));
 
 adminRouter.patch('/:id', asyncHandler(async (req, res) => {
@@ -228,15 +271,36 @@ adminRouter.post('/:id/rows', asyncHandler(async (req, res) => {
   if (incoming.length > CHUNK_LIMIT) {
     return res.status(400).json({ error: `Send at most ${CHUNK_LIMIT} rows per request.` });
   }
-  const columns = parseJson(ds.col_names, []);
-  const keyCols = parseJson(ds.key_cols, []);
+  // A re-upload can bring a differently shaped sheet — different columns, or
+  // different keys. That is only accepted together with `replace`, because the
+  // stored rows would otherwise describe columns that no longer exist. The
+  // token is untouched either way, so a printed code keeps working.
+  let columns = parseJson(ds.col_names, []);
+  let keyCols = parseJson(ds.key_cols, []);
+  const reshape = !!req.body?.replace && req.body?.col_names !== undefined;
+  let shape = null;
+  if (reshape) {
+    shape = readShape(req.body);
+    if (shape.error) return res.status(400).json({ error: shape.error });
+    columns = shape.columns;
+    keyCols = shape.keyCols;
+  }
 
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     if (req.body?.replace) {
       await conn.query('DELETE FROM qr_row_keys WHERE dataset_id = ?', [id]);
+      // The scan log outlives the rows it points at: keep the attempts, drop
+      // the dangling row reference.
+      await conn.query('UPDATE qr_scans SET row_id = NULL WHERE dataset_id = ?', [id]);
       await conn.query('DELETE FROM qr_rows WHERE dataset_id = ?', [id]);
+    }
+    if (shape) {
+      await conn.query(
+        'UPDATE qr_datasets SET col_names = ?, key_cols = ?, hidden_cols = ? WHERE id = ?',
+        [JSON.stringify(shape.columns), JSON.stringify(shape.keyCols), JSON.stringify(shape.hiddenCols), id]
+      );
     }
     const [[{ n: existing }]] = await conn.query('SELECT COUNT(*) AS n FROM qr_rows WHERE dataset_id = ?', [id]);
     if (existing + incoming.length > MAX_ROWS) {
@@ -247,19 +311,13 @@ adminRouter.post('/:id/rows', asyncHandler(async (req, res) => {
     let index = existing;
     let stored = 0;
     for (const raw of incoming) {
-      // Keep only the declared columns, in the declared order, as strings.
-      const data = {};
-      for (const col of columns) data[col] = String(raw?.[col] ?? '').trim();
+      const data = shapeRow(columns, raw);
       if (!Object.values(data).some(Boolean)) continue;   // skip blank rows
       const [ins] = await conn.query(
         'INSERT INTO qr_rows (dataset_id, row_index, data) VALUES (?, ?, ?)',
         [id, index++, JSON.stringify(data)]
       );
-      const keys = [];
-      for (const col of keyCols) {
-        const key = normalizeKey(data[col]);
-        if (key) keys.push([id, ins.insertId, col, key]);
-      }
+      const keys = keyRowsFor(id, ins.insertId, keyCols, data);
       if (keys.length) {
         await conn.query('INSERT INTO qr_row_keys (dataset_id, row_id, col_name, key_value) VALUES ?', [keys]);
       }
@@ -267,6 +325,94 @@ adminRouter.post('/:id/rows', asyncHandler(async (req, res) => {
     }
     await conn.commit();
     res.json({ stored, total: index });
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
+  }
+}));
+
+// Editing one row. The lookup index is rebuilt for that row alone, in the same
+// transaction, so a changed key can never point at the old value.
+adminRouter.patch('/:id/rows/:rowId', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const rowId = Number(req.params.rowId);
+  const [[ds]] = await pool.query('SELECT * FROM qr_datasets WHERE id = ? LIMIT 1', [id]);
+  if (!ds) return res.status(404).json({ error: 'QR not found.' });
+  const [[existing]] = await pool.query(
+    'SELECT id FROM qr_rows WHERE id = ? AND dataset_id = ? LIMIT 1', [rowId, id]);
+  if (!existing) return res.status(404).json({ error: 'That row is no longer there.' });
+
+  const columns = parseJson(ds.col_names, []);
+  const keyCols = parseJson(ds.key_cols, []);
+  const data = shapeRow(columns, req.body?.data);
+  if (!Object.values(data).some(Boolean)) {
+    return res.status(400).json({ error: 'A row cannot be entirely empty — delete it instead.' });
+  }
+  const keys = keyRowsFor(id, rowId, keyCols, data);
+  if (!keys.length) {
+    return res.status(400).json({
+      error: `Fill in at least one key column (${keyCols.join(' or ')}) — nobody could look this row up otherwise.`,
+    });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.query('UPDATE qr_rows SET data = ? WHERE id = ?', [JSON.stringify(data), rowId]);
+    await conn.query('DELETE FROM qr_row_keys WHERE row_id = ?', [rowId]);
+    await conn.query('INSERT INTO qr_row_keys (dataset_id, row_id, col_name, key_value) VALUES ?', [keys]);
+    await conn.commit();
+    res.json({ row: { id: rowId, data } });
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
+  }
+}));
+
+// Deleting one row. row_index is left with a gap rather than renumbered: the
+// order is what matters, and renumbering would rewrite every later row.
+adminRouter.delete('/:id/rows/:rowId', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const rowId = Number(req.params.rowId);
+  const [[existing]] = await pool.query(
+    'SELECT id FROM qr_rows WHERE id = ? AND dataset_id = ? LIMIT 1', [rowId, id]);
+  if (!existing) return res.status(404).json({ error: 'That row is no longer there.' });
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.query('DELETE FROM qr_row_keys WHERE row_id = ?', [rowId]);
+    await conn.query('UPDATE qr_scans SET row_id = NULL WHERE row_id = ?', [rowId]);
+    await conn.query('DELETE FROM qr_rows WHERE id = ?', [rowId]);
+    await conn.commit();
+    res.json({ deleted: 1 });
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
+  }
+}));
+
+// Emptying a QR without deleting it: the token, the title and every setting
+// stay, so the printed code still works and new data can be uploaded into it.
+adminRouter.delete('/:id/rows', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const [[ds]] = await pool.query('SELECT id FROM qr_datasets WHERE id = ? LIMIT 1', [id]);
+  if (!ds) return res.status(404).json({ error: 'QR not found.' });
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.query('DELETE FROM qr_row_keys WHERE dataset_id = ?', [id]);
+    await conn.query('UPDATE qr_scans SET row_id = NULL WHERE dataset_id = ?', [id]);
+    const [r] = await conn.query('DELETE FROM qr_rows WHERE dataset_id = ?', [id]);
+    await conn.commit();
+    res.json({ deleted: r.affectedRows });
   } catch (e) {
     await conn.rollback();
     throw e;
